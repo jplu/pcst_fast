@@ -2,7 +2,8 @@
 
 CXX = g++
 CXXFLAGS_BASE = -std=c++23 -O3 -Wall -Wextra -pedantic -fPIC -fopenmp
-CXXFLAGS_RELEASE = $(CXXFLAGS_BASE) -DNDEBUG -march=native -fomit-frame-pointer -ffast-math -flto
+# No -ffast-math: it breaks the infinity handling of the core algorithm (see setup.py).
+CXXFLAGS_RELEASE = $(CXXFLAGS_BASE) -DNDEBUG -march=native -fomit-frame-pointer -flto
 CXXFLAGS_DEBUG = $(CXXFLAGS_BASE) -g
 LDFLAGS = -fopenmp
 LDFLAGS_RELEASE = -fopenmp -O3 -flto
@@ -37,7 +38,13 @@ INCLUDES = -I$(INCLUDEDIR) \
            -I$(EXTERNALDIR)/pybind11/include
 
 PYTHON_CFLAGS := $(shell $(PYTHON_CONFIG) --cflags)
-PYTHON_LDFLAGS := $(shell $(PYTHON_CONFIG) --ldflags --embed || $(PYTHON_CONFIG) --ldflags)
+# Extension modules must not link against libpython (the interpreter provides the symbols);
+# linking it breaks statically-linked Python builds. macOS needs dynamic lookup instead.
+ifeq ($(shell uname -s),Darwin)
+    PYTHON_LDFLAGS := -undefined dynamic_lookup
+else
+    PYTHON_LDFLAGS :=
+endif
 
 CORE_SRCS = $(wildcard $(SRCDIR)/*.cc $(SRCDIR)/pruning/*.cc)
 TEST_NAMES = logger end_to_end pcst_core_algorithm no_pruner simple_pruner gw_pruner strong_pruner pcst_performance
@@ -125,11 +132,11 @@ all: check_compiler python_binding
 
 astyle:
 	@echo "Formatting C++ files"
-	astyle --style=google --mode=c --recursive --suffix=none *.cc,*.h
+	astyle --style=google --mode=c --recursive --suffix=none "src/*.cc" "include/*.h" "tests/*.cc" "tests/*.h" "bindings/*.cc"
 
 content:
 	@echo "Generate repository content"
-	python content.py
+	@if [ -f content.py ]; then $(PYTHON) content.py; else echo "content.py not found (it is not part of the repository)." >&2; exit 1; fi
 
 python_binding: check_compiler $(PYTHON_MODULE)
 

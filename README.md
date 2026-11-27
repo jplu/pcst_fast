@@ -21,7 +21,7 @@ A fast C++ implementation of the Prize-Collecting Steiner Forest (PCSF) algorith
     *   GCC version 13+
     *   Clang version 15+
     *   MSVC (Visual Studio 2022 v17.4+) - *Required if installing via `pip` on Windows*
-*   **Python:** Version 3.9+
+*   **Python:** Version 3.10+
 *   **Build System:**
     *   `make` (if building manually using the Makefile)
     *   Standard Python packaging tools (`pip`, `setuptools`, `build`)
@@ -80,10 +80,10 @@ Constraints can be applied, such as requiring a specific `root` node (PCST varia
 
 ### Parameters
 
-*   `edges` (`numpy.ndarray[np.int64]`):
+*   `edges` (`numpy.ndarray[np.int32]` or `numpy.ndarray[np.int64]`, or a nested list of integers):
     *   Shape: `(num_edges, 2)`
     *   Content: An array listing the undirected edges. Each row represents an edge defined by the 0-based indices of the two nodes it connects.
-    *   Requirements: Must be C-contiguous. Node indices must be non-negative and fit within a 32-bit signed integer (`< 2^31`).
+    *   Requirements: Node indices must be non-negative and fit within a 32-bit signed integer (`< 2^31`). A C-contiguous `np.int32` array is used without any copy; other integer inputs are converted once (a linear pass). Floating-point arrays are rejected.
 *   `prizes` (`numpy.ndarray[np.float64]`):
     *   Shape: `(num_nodes,)`
     *   Content: An array where each element `prizes[i]` is the non-negative prize associated with node `i`.
@@ -98,27 +98,30 @@ Constraints can be applied, such as requiring a specific `root` node (PCST varia
     *   Requirements: If non-negative, must be a valid node index (`0 <= root < num_nodes`).
 *   `num_clusters` (`int`):
     *   Target number of trees (connected components) in the output forest.
-    *   **Rooted case (`root >= 0`):** This parameter is effectively ignored (internally treated as 1), as the algorithm seeks a single tree containing the `root`. A warning may be issued if `num_clusters > 1` is provided.
+    *   **Rooted case (`root >= 0`):** Must be `1`, as the algorithm seeks a single tree containing the `root`. Any other value raises a `ValueError`.
     *   **Unrooted case (`root < 0`):** Must be a positive integer (`>= 1`). Specifies the desired number of trees in the resulting forest.
 *   `pruning` (`str`):
     *   Specifies the pruning method applied after the main algorithm phase to potentially improve the solution or enforce structural properties.
-    *   Available options: `"none"`, `"simple"`, `"gw"` (Goemans-Williamson based), `"strong"`. *(Note: Based on original README, confirm if "connectfinal" is a valid option)*
+    *   Available options: `"none"`, `"simple"`, `"gw"` (Goemans-Williamson based), `"strong"` (case-insensitive).
 *   `verbosity_level` (`int`, optional):
-    *   Controls the verbosity of the C++ backend logging (output to Python's stdout/stderr via `print()`).
+    *   Controls the verbosity of the C++ backend logging. Messages are written to the process's C-level `stderr` (not through Python's `sys.stderr`, so they do not appear in Jupyter notebook cells).
     *   Levels: `0` (FATAL), `1` (ERROR), `2` (WARNING), `3` (INFO), `4` (DEBUG), `5` (TRACE).
     *   Default: `0`.
 
 ### Returns
 
-*   `tuple[numpy.ndarray[np.int64], numpy.ndarray[np.int64]]`:
+*   `tuple[numpy.ndarray[np.int32], numpy.ndarray[np.int32]]`:
     A tuple containing two NumPy arrays:
-    1.  `nodes`: A 1D array (`np.int64`) containing the sorted indices of the nodes selected for the optimal forest/tree.
-    2.  `edges`: A 1D array (`np.int64`) containing the sorted indices of the edges selected for the optimal forest/tree. These indices correspond to the rows in the input `edges` array and elements in the `costs` array.
+    1.  `nodes`: A 1D array (`np.int32`) containing the indices of the nodes selected for the optimal forest/tree.
+    2.  `edges`: A 1D array (`np.int32`) containing the indices of the edges selected for the optimal forest/tree. These indices correspond to the rows in the input `edges` array and elements in the `costs` array.
+
+    The arrays are not guaranteed to be sorted; use `np.sort` if you need a sorted order.
 
 ### Raises
 
-*   `ValueError`: If input arguments are invalid (e.g., incorrect array shapes, dimensions, types; negative costs/prizes; invalid `num_clusters` for the unrooted case; unrecognized `pruning` string; node indices too large for internal 32-bit representation).
-*   `IndexError`: If node indices provided in `edges` or the `root` index are outside the valid range `[0, num_nodes)`.
+*   `TypeError`: If `edges` is not an integer array or a nested list of integers.
+*   `ValueError`: If input arguments are invalid (e.g., incorrect array shapes or dimensions; negative or NaN costs/prizes; invalid `num_clusters`; unrecognized `pruning` string).
+*   `IndexError`: If node indices provided in `edges` or the `root` index are outside the valid range `[0, num_nodes)`, including indices that do not fit in a 32-bit signed integer.
 *   `RuntimeError`: If the underlying C++ algorithm encounters an internal error. Check the logged output for more details based on the `verbosity_level`.
 
 ## Example
@@ -152,7 +155,7 @@ prizes = np.array([5.0, 1.0, 5.0, 6.0], dtype=np.float64) # Node prizes
 # --- Run Rooted PCST ---
 # Find a tree rooted at node 0, aiming to maximize (sum of prizes) - (sum of costs)
 root_node = 0
-clusters = 1 # Ignored for rooted, must be 1 tree
+clusters = 1 # Must be 1 for rooted problems
 pruning_method = "strong"
 verbose = 0 # Set higher (e.g., 3 for INFO) to see C++ logs
 

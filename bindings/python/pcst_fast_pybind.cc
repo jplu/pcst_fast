@@ -18,6 +18,8 @@
 #include <span>
 #include <memory>
 #include <map>
+#include <limits>
+#include <optional>
 
 namespace py = pybind11;
 using namespace cluster_approx;
@@ -32,7 +34,7 @@ LogLevel map_verbosity_to_log_level(int verbosity_level) {
 }
 
 std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
-    py::array_t<NodeId, py::array::c_style> edges,
+    py::object edges_obj,
     py::array_t<double, py::array::c_style> prizes,
     py::array_t<double, py::array::c_style> costs,
     NodeId root,
@@ -40,7 +42,23 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
     const std::string& pruning_method_str,
     int verbosity_level) {
     
-    py::buffer_info edges_info = edges.request();
+    // Fast path: C-contiguous int32 arrays are used in place (zero copy, as before).
+    // Anything else (int64 arrays, lists, non-contiguous) is converted once to int64 with
+    // numpy 'safe' casting (floats/uint64 are rejected), range-checked, and narrowed to int32.
+    using EdgesI32 = py::array_t<NodeId, py::array::c_style>;
+    using EdgesI64 = py::array_t<int64_t, py::array::c_style>;
+    std::optional<EdgesI32> edges32;
+    std::optional<EdgesI64> edges64;
+    if (EdgesI32::check_(edges_obj)) {
+        edges32 = py::reinterpret_borrow<EdgesI32>(edges_obj);
+    } else {
+        EdgesI64 tmp = EdgesI64::ensure(edges_obj);
+        if (!tmp) {
+            throw py::type_error("Edges must be an integer array (or nested list) of shape (num_edges, 2).");
+        }
+        edges64 = std::move(tmp);
+    }
+    py::buffer_info edges_info = edges32 ? edges32->request() : edges64->request();
     py::buffer_info prizes_info = prizes.request();
     py::buffer_info costs_info = costs.request();
 
@@ -61,7 +79,11 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
         throw std::invalid_argument("Number of costs must match the number of edges.");
     }
 
-    if (root != kInvalidNodeId && (root < 0 || static_cast<size_t>(root) >= num_nodes)) {
+    // Any negative root selects the unrooted variant (documented behaviour, as in the original).
+    if (root < 0) {
+        root = kInvalidNodeId;
+    }
+    if (root != kInvalidNodeId && static_cast<size_t>(root) >= num_nodes) {
         throw std::out_of_range("Root node index " + std::to_string(root) +
                                 " is out of range [0, " + std::to_string(num_nodes) + ").");
     }
@@ -88,7 +110,23 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
     logger.log(LogLevel::INFO, "pcst_fast pybind called. Root: {}, Target Clusters: {}, Pruning: {}, Verbosity: {}",
                root, num_clusters, pruning_method_str, verbosity_level);
 
-    auto* edges_ptr = static_cast<NodeId*>(edges_info.ptr);
+    std::vector<std::pair<NodeId, NodeId>> converted_edges;
+    const NodeId* edges_ptr = nullptr;
+    if (edges32) {
+        edges_ptr = static_cast<const NodeId*>(edges_info.ptr);
+    } else {
+        const auto* src = static_cast<const int64_t*>(edges_info.ptr);
+        converted_edges.resize(num_edges);
+        constexpr int64_t kMax = std::numeric_limits<NodeId>::max();
+        for (size_t i = 0; i < num_edges; ++i) {
+            const int64_t u = src[2 * i], v = src[2 * i + 1];
+            if (u < 0 || u > kMax || v < 0 || v > kMax) {
+                throw std::out_of_range("Edge " + std::to_string(i) + " has an endpoint outside the int32 range.");
+            }
+            converted_edges[i] = {static_cast<NodeId>(u), static_cast<NodeId>(v)};
+        }
+        edges_ptr = reinterpret_cast<const NodeId*>(converted_edges.data());
+    }
     auto* prizes_ptr = static_cast<double*>(prizes_info.ptr);
     auto* costs_ptr = static_cast<double*>(costs_info.ptr);
 
@@ -176,7 +214,7 @@ PYBIND11_MODULE(pcst_fast, m) {
           py::arg("root"),
           py::arg("num_clusters"),
           py::arg("pruning"),
-          py::arg("verbosity_level") = -1,
+          py::arg("verbosity_level") = 0,
           R"pbdoc(
         Runs the Prize-Collecting Steiner Forest algorithm (Fast C++ Implementation).
         Releases the Python Global Interpreter Lock (GIL) during C++ execution.
@@ -187,9 +225,10 @@ PYBIND11_MODULE(pcst_fast, m) {
         and potentially requiring a specific root node.
 
         Args:
-            edges (numpy.ndarray[int32]): Array of shape (num_edges, 2) listing undirected edges
-                                           using 0-based node indices. Must be C-contiguous.
-                                           Must use 32-bit signed integers (np.int32) to avoid copying.
+            edges (numpy.ndarray[int32 or int64] or nested list): Array of shape (num_edges, 2)
+                                           listing undirected edges using 0-based node indices.
+                                           C-contiguous np.int32 arrays are used without copying;
+                                           other integer inputs are converted (indices must fit in int32).
             prizes (numpy.ndarray[float64]): Array of shape (num_nodes,) listing non-negative node prizes.
                                              Must be C-contiguous.
             costs (numpy.ndarray[float64]): Array of shape (num_edges,) listing non-negative edge costs.
@@ -198,9 +237,8 @@ PYBIND11_MODULE(pcst_fast, m) {
                         Use -1 or any negative value for the unrooted variant (PCSForest).
                         Must be less than num_nodes if non-negative.
             num_clusters (int): The target number of trees (connected components) in the output forest.
-                                For the rooted variant (root >= 0), this is typically 1 (or 0 internally),
-                                resulting in a single tree containing the root. If set > 1 for rooted,
-                                a warning is printed and it's treated as 1 (0 internally).
+                                For the rooted variant (root >= 0), this must be 1 (a ValueError is
+                                raised otherwise): the result is a single tree containing the root.
                                 For the unrooted variant (root < 0), this must be positive.
             pruning (str): The pruning method to apply after the main algorithm phase to potentially
                            improve the solution quality or enforce structure.
@@ -213,20 +251,24 @@ PYBIND11_MODULE(pcst_fast, m) {
                                               3: INFO
                                               4: DEBUG
                                               5: TRACE
-                                             Output goes to Python's stdout/stderr via print().
+                                             Messages are written to the process's C-level stderr
+                                             (not through Python's sys.stderr, so they do not show up
+                                             in Jupyter notebook cells).
 
         Returns:
             tuple[numpy.ndarray[int32], numpy.ndarray[int32]]: A pair containing:
-                - nodes: A 1D numpy array of selected node indices (int32) present in the solution forest. Sorted.
+                - nodes: A 1D numpy array of selected node indices (int32) present in the solution forest.
                 - edges: A 1D numpy array of selected edge indices (int32), corresponding to the
-                         indices in the input "costs" and "edges" arrays, forming the solution forest. Sorted.
+                         indices in the input "costs" and "edges" arrays, forming the solution forest.
+                The arrays are not guaranteed to be sorted (sort them with numpy.sort if needed).
 
         Raises:
-            ValueError: If input arrays have incorrect shapes, dimensions, or types; if num_clusters
-                        is invalid for the rooted/unrooted case; if costs/prizes are negative;
-                        if the pruning string is not recognized; or if input
-                        indices are too large for internal 32-bit representation.
-            IndexError: If node indices in "edges" or the "root" index are out of the valid range [0, num_nodes).
+            TypeError: If edges is not an integer array or nested list of integers.
+            ValueError: If input arrays have incorrect shapes or dimensions; if num_clusters
+                        is invalid for the rooted/unrooted case; if costs/prizes are negative or NaN;
+                        or if the pruning string is not recognized.
+            IndexError: If node indices in "edges" or the "root" index are out of the valid range [0, num_nodes)
+                        (including indices that do not fit in a 32-bit signed integer).
             RuntimeError: If the underlying C++ algorithm encounters an internal error or fails to run successfully. Check logged output.
         )pbdoc"
          );
@@ -239,17 +281,9 @@ PYBIND11_MODULE(pcst_fast, m) {
     m.attr("__version__") = "dev";
 #endif
 
-    py::register_exception_translator([](std::exception_ptr p) {
-        try {
-            if (p) std::rethrow_exception(p);
-        } catch (const std::invalid_argument &e) {
-            PyErr_SetString(PyExc_ValueError, e.what());
-        } catch (const std::runtime_error &e) {
-            PyErr_SetString(PyExc_RuntimeError, e.what());
-        } catch (const std::out_of_range &e) {
-            PyErr_SetString(PyExc_IndexError, e.what());
-        } catch (const std::exception &e) {
-            PyErr_SetString(PyExc_Exception, e.what());
-        }
-    });
+    // No custom exception translator: pybind11's default one already maps
+    // std::invalid_argument -> ValueError, std::out_of_range -> IndexError and
+    // std::runtime_error -> RuntimeError. A translator registered with
+    // py::register_exception_translator is process-wide and would also hijack the
+    // exceptions (KeyError, StopIteration, ...) of every other pybind11 module.
 }

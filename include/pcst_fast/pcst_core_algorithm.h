@@ -22,13 +22,19 @@ class PCSTCoreAlgorithm {
                       int target_num_active_clusters,
                       Logger* logger);
 
+    // The algorithm keeps a reference to `graph`: binding it to a temporary would dangle.
+    PCSTCoreAlgorithm(const GraphData&& graph,
+                      int target_num_active_clusters,
+                      Logger* logger) = delete;
+
     ~PCSTCoreAlgorithm();
 
     PCSTCoreAlgorithm(const PCSTCoreAlgorithm&) = delete;
     PCSTCoreAlgorithm& operator=(const PCSTCoreAlgorithm&) = delete;
 
     PCSTCoreAlgorithm(PCSTCoreAlgorithm&&) noexcept = default;
-    PCSTCoreAlgorithm& operator=(PCSTCoreAlgorithm&&) noexcept = default;
+    // Not assignable: the reference member `graph_` cannot be rebound.
+    PCSTCoreAlgorithm& operator=(PCSTCoreAlgorithm&&) = delete;
 
     [[nodiscard]] CoreAlgorithmResult run();
 

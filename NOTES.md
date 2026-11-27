@@ -45,19 +45,29 @@
         *   NoPruner::prune was updated to replicate the original node set construction logic (endpoints + isolated good nodes) and return the unfiltered phase1_edges.
         *   SimplePruner, GWPruner, and StrongPruner were updated to perform the initial filtering of phase1_edges based on initial_node_filter (the node_good vector) as their starting point, matching the original code's use of phase2_result.
 
-2. GW Pruning Logic (Partially Addressed)
+2. GW Pruning Logic (Fixed)
     *   Issue 1: The GW pruning results differed in rooted cases where an edge connected to the root node via an Active-Inactive merge (Simple3TestRootedGWPruning).
-        *   Root Cause 1: The original code appeared to always keep such edges connected to the root, deviating from the standard GW pruning rule (which would discard it if the root wasn't marked necessary by another path).
-        *   Resolution 1: The refactored GWPruner was modified with a special case to not prune Active-Inactive merge edges where the inactive node is the specified root, mimicking the original behavior.
+        *   Root Cause 1: The refactored core recorded merges into the root cluster as inactive-merge events. The original code does not (`if (!other_cluster.contains_root)`): the root cluster is always part of the solution.
+        *   First (incomplete) resolution: a special case in GWPruner kept the edge only when the inactive-side *node* was the root. When the root cluster had already grown, the edge touched another node of the root cluster and GW pruning deleted the whole root side, root included (~40% of random rooted instances).
+        *   Resolution 1: `merge_clusters` no longer records merges into the root cluster as inactive-merge events (original behaviour); the GWPruner special case was removed. Covered by `RootedGWKeepsRootWhenRootClusterHasGrown`.
     *   Issue 2: The GW pruning results differed significantly in an unrooted case (Simple6TestUnRootedGWPruning). The original kept all edges, while the refactored code pruned several based on the standard necessity check.
         *   Root Cause 2: The original code's log/behavior suggested it was marking nodes/clusters as "necessary" more liberally than the standard GW pruning algorithm dictates (possibly keeping any AI edge where either endpoint was necessary, or using a different propagation).
-        *   Resolution 2: This discrepancy was not "fixed" by altering the refactored code to match the original's seemingly non-standard behavior. The refactored GWPruner implements the standard logic (keep AI edge only if inactive side is necessary at the time of checking). The test failure for Simple6TestUnRootedGWPruning persists, reflecting this difference, likely indicating an issue or variation in the original implementation/test.
+        *   Resolution 2: This discrepancy was not "fixed" by altering the refactored code to match the original's seemingly non-standard behavior. The refactored GWPruner implements the standard logic (keep AI edge only if inactive side is necessary at the time of checking). Update: Simple6TestUnRootedGWPruning now passes with the original expectation (all edges kept); the refactored GW pruner follows the same rule as the original.
 
 3. Core Algorithm Execution Path (Tie-Breaking) (Not "Fixed")
-    *   Issue: In a complex rooted test (Medium1TestRootedGWPruning), the core algorithm produced a different set of selected phase1_edges compared to the original execution trace.
-    *   Root Cause: This difference stemmed from the order in which events occurring at the exact same time (t=0.4) were processed. The standard C++ data structures used in the refactoring (std::set for PriorityQueue, PairingHeap's internal logic) resolved ties differently than the original implementation's data structures.
+    *   Issue: In a complex rooted test (Medium1TestRootedGWPruning), the core algorithm produced a different set of selected phase1_edges compared to the original execution trace (edge 17 instead of 16; the test expectation was updated accordingly).
+    *   Root Cause: This difference stemmed from the order in which events occurring at the exact same time (t=0.4) were processed. The refactored data structures resolve equal keys differently from the original ones: the 4-ary heap `PriorityQueue` (the original used `std::set<pair<value, index>>`), the inlined pairing heap `ph_link` (on ties the original made the second node the parent), and self-loops (no longer inserted in the heaps). All these choices are valid; with every tie-break aligned on the original, the outputs are identical.
     *   Resolution: This was not "fixed" by forcing arbitrary tie-breaking. It's accepted as a potential, valid outcome of using different underlying data structure implementations while preserving the algorithm's high-level logic. The test still fails against the original expectation because the input to the pruning phase differs.
 
+
+4. Event Ordering and Floating-Point Tolerances (Fixed)
+    *   Issue: The main loop processed an edge event before a cluster deactivation when `edge_time <= cluster_time + 1e-6`, and the merge test also accepted `|remainder| < 1e-6`. Ties were resolved in favour of merges (systematically worse solutions on integer-valued inputs), time could move backwards, and results depended on the scale of the input (at scale 1e-7, ~90% of instances differed from the original).
+    *   Resolution: strict `edge_time < cluster_time` and the original relative merge test (`remainder < eps * cost || remainder == 0`). The strong pruner uses the original thresholds (0 instead of an absolute 1e-9). Covered by `TieBetweenEdgeAndDeactivationDeactivatesFirst` and `ResultIsScaleInvariant`.
+
+5. Build and Bindings (Fixed)
+    *   `-ffast-math` removed: with finite-math-only the `== infinity()` loop exit was optimised away (crash on infinite prizes) and outputs differed from the tested debug build. `-march=native` removed from `setup.py` (non-portable wheels). Neither flag gave a measurable speed-up.
+    *   Python edges accept int64 arrays and lists (C-contiguous int32 arrays are still used without copy); the process-wide exception translator was removed (it broke exceptions and iteration in every other pybind11 module).
+    *   `CSRGraph::get_neighbors` no longer forms `&vec[size()]` (UB, aborted with `_GLIBCXX_ASSERTIONS`); attribute placement fixed for Clang.
 
 
 ## **Remaining Improvements**
@@ -65,14 +75,12 @@
 **I. Performance & Latency**
 
 1.  **Data Structures:**
-    *   **Priority Queues:** The `PriorityQueue` class (used for `clusters_deactivation_` and `clusters_next_edge_event_`) is based on `std::set`, providing O(log N) for insert, delete-min, and find (needed for delete/decrease-key). While flexible, specialized heap structures could be faster *if* certain operations dominate:
-        *   If only insert/delete-min are critical, `std::priority_queue` (binary heap) offers better constant factors (O(log N) insert, O(log N) delete-min, but no efficient decrease-key/delete-element).
-        *   If decrease-key is frequent and performance-critical, investigate alternatives like Fibonacci heaps or specialized d-ary heaps, though their complexity and constant factors can be higher in practice than simpler heaps.
+    *   **Priority Queues (done):** `PriorityQueue` is now an indexed 4-ary heap (position array for O(log N) update/delete, linear-time `build_heap` at initialisation).
     *   **Pairing Heap (`PairingHeap`)**: Known for good *amortized* performance, especially with decrease-key. However, `delete_min` can have higher worst-case cost due to the multi-pass merge. For specific usage patterns, a simpler binary heap or d-ary heap might offer more consistent performance, *if* decrease-key isn't the bottleneck. Replacing it would require careful reimplementation to match the offset logic.
     *   **Profiling Needed:** The actual bottleneck (core algorithm loop vs. pruning, heap vs. queue vs. traversals) should be determined through profiling on representative datasets before optimizing data structures.
 
 2.  **Memory Allocation & Locality:**
-    *   **`PairingHeap::Node` Allocation:** Nodes are allocated individually using `new`. For large heaps, this causes fragmentation and cache misses. Using a **pool allocator** or **arena allocator** for `Node` objects could significantly improve performance by reducing allocation overhead and improving data locality.
+    *   **Pairing heap nodes (done):** the pairing heap is inlined in `PCSTCoreAlgorithm` (`ph_*` methods) and its nodes live in a single `std::vector<PairingHeapNode>` indexed by edge part, with no per-node allocation.
     *   **`std::vector` Reallocations:** Vectors like `clusters_`, `edge_parts_`, `inactive_merge_events_`, etc., can reallocate. While `reserve` is used in `initialize`, accurately predicting the final size (especially for `clusters_` which grows during merges) is hard. Over-reserving wastes memory, under-reserving causes copies. Custom allocators or alternative containers (like `std::deque` if locality isn't paramount but reallocations are costly) could be considered, but likely offer minor gains compared to node allocation.
 
 3.  **Algorithm Internals:**
@@ -85,13 +93,9 @@
 **II. Memory Usage**
 
 1.  **Data Structure Overheads:**
-    *   `std::set` (in `PriorityQueue`) has per-node memory overhead (pointers, color bits). A vector-based heap uses less memory per element.
-    *   `PairingHeap::Node` stores multiple pointers.
-    *   `std::vector<PairingHeapType::ItemHandle>` in `PriorityQueue` adds memory for storing iterators/pointers.
-    *   `Cluster` struct containing a `PairingHeap` member means significant memory per cluster.
+    *   Cluster state is stored as a structure of arrays in `PCSTCoreAlgorithm`; the `Cluster` struct is only materialised in `CoreAlgorithmResult::final_cluster_state` (used by the GW pruner).
 
 2.  **Potential Reductions:**
-    *   **Alternative Priority Queue:** Using a `std::priority_queue` (if feasible based on required operations) would reduce per-element memory overhead compared to `std::set`.
     *   **Heap Node Pooling:** As mentioned in performance, pool allocators also reduce memory fragmentation and potentially overall usage.
     *   **Graph Representation during Pruning:** Pruners currently build adjacency lists. If memory is extremely constrained, consider algorithms that work directly on the edge list, although this often increases algorithmic complexity.
     *   **Sparse Data Structures:** If the input graphs are typically very sparse, ensure underlying structures don't allocate excessive memory for non-existent nodes/edges (current `std::vector` usage based on max node ID is generally okay but could be refined).
@@ -100,7 +104,6 @@
 
 1.  **Current State (Good):** The refactoring significantly improved design by separating Core, Pruners, Data Structures, Logging, and Interfaces. Modularity is much better.
 2.  **Potential Refinements:**
-    *   **`PairingHeap` Buffer Dependency:** The external `shared_buffer` is awkward. The heap could potentially manage its own internal buffer (e.g., as a `thread_local` static member or a regular member) to simplify its API, at the cost of potentially more memory use if multiple heaps exist simultaneously without sharing.
     *   **Interface Header Coupling:** `pcst_interfaces.h` currently needs `#include "pcst_fast/pcst_core_internals.h"` because `CoreAlgorithmResult` contains `std::vector<Cluster>`. This exposes `Cluster` (and potentially other internals) more widely. A possible refinement (at the cost of complexity) would be to define an opaque `ClusterStateHandle` in the interface and have `CoreAlgorithmResult` return a container of handles, with the concrete `Cluster` objects managed internally by the Core/Pruner.
     *   **Pruner State Management:** Each pruner now manages its state. This is good, but ensure proper cleanup and minimal state duplication.
     *   **`pruning_utils.cc`:** Ensure this only contains genuinely shared utilities. Functions used by only one pruner should live in that pruner's `.cc` file.
@@ -112,15 +115,11 @@
 
 **IV. Correctness & Robustness**
 
-1.  **Test Discrepancies:** The known differences between refactored output and original test expectations (e.g., `Medium1Test`, `Simple6Test`) need resolution. Either the refactored code has a subtle bug deviating from the original algorithm, or the original code/tests had issues. This is the highest priority for correctness. Focus on:
-    *   Tie-breaking in heaps/queues.
-    *   Floating point comparisons (`eps_`).
-    *   Specific logic in GW pruning (necessity check).
-    *   Logic in `mark_nodes_as_good` (especially rooted case).
+1.  **Test Discrepancies (resolved):** `Simple6Test` passes with the original expectation. `Medium1Test` differs only by tie-breaking (see Encountered Issues 3). Differential testing against the original implementation on random real-valued graphs shows identical outputs; remaining differences on integer-valued graphs come only from tie-breaking.
 2.  **Floating Point Precision:** Using `double` and `eps_` comparisons works generally but can be fragile. For ultimate robustness in edge cases, consider using scaled integers or dedicated exact arithmetic libraries if precision issues are suspected.
 3.  **Error Handling:** Use of `std::invalid_argument` and `std::runtime_error` is appropriate. Ensure all potential error conditions (invalid inputs, unexpected states) are covered. Constructor validation is now better.
 4.  **Assertions:** Assertions help catch internal logic errors during development/debugging. Maintain them for critical invariants.
-5.  **Resource Management:** Ensure RAII is used correctly (e.g., `std::vector` handles its memory). The `PairingHeap` cleanup relies on its owner (the `Cluster` vector) calling `release_memory` implicitly via the destructor, which seems okay.
+5.  **Resource Management:** All state is held in `std::vector`s (RAII); there is no manual memory management left.
 
 **V. Usability & API**
 
@@ -134,17 +133,13 @@
 
 | Category        | Improvement Area                                     | Potential Benefit           | Difficulty/Trade-off                     |
 | :-------------- | :--------------------------------------------------- | :-------------------------- | :--------------------------------------- |
-| **Performance** | Profile & Optimize Data Structures (Heaps/Queues)    | Latency Reduction           | Requires profiling, specific gains vary  |
-|                 | Pool/Arena Allocation for Heap Nodes                 | Latency, Cache Locality     | Moderate complexity                      |
+| **Performance** | Profile & Optimize Data Structures (Heaps/Queues)    | Latency Reduction           | Done (4-ary heap, inlined pairing heap)  |
 |                 | Optimize Pruning Graph Traversals                    | Latency                     | Minor gains likely, complex              |
 |                 | Python Output Views (avoid copy)                     | Latency (large results)     | Higher pybind11 complexity             |
-| **Memory**      | Alternative Priority Queue (e.g., binary heap)       | Lower Overhead              | Lose decrease-key efficiency           |
-|                 | Pool/Arena Allocation                                | Fragmentation, Usage        | Moderate complexity                      |
-|                 | Pruning w/o Adjacency List                           | Lower Memory (Pruning)      | Higher algorithm complexity            |
-| **Design**      | Internalize `PairingHeap` Buffer                     | Cleaner API                 | Potentially higher memory if no share    |
-|                 | Decouple Interfaces (Opaque Handles?)                | Less Header Coupling        | Higher complexity                        |
+| **Memory**      | Pruning w/o Adjacency List                           | Lower Memory (Pruning)      | Higher algorithm complexity            |
+| **Design**      | Decouple Interfaces (Opaque Handles?)                | Less Header Coupling        | Higher complexity                        |
 |                 | **Decouple GWPruner from Core State**                | **Modularity, Testability** | **May change output vs. original test** |
-| **Correctness** | **Resolve Test Discrepancies vs Original**           | **CRITICAL**                | Requires deep debugging/analysis         |
+| **Correctness** | Resolve Test Discrepancies vs Original               | Done                        | Only tie-breaking differences remain     |
 |                 | Floating Point Robustness (Scaled Int?)              | Higher Robustness           | Significant code changes                 |
 |                 | Ensure Full Exception Coverage                       | Robustness                  | Review code paths                      |
 | **Usability**   | Python Logger Integration                            | Better Python Experience    | Moderate pybind11 complexity             |

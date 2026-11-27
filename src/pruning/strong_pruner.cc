@@ -171,7 +171,7 @@ void StrongPruner::strong_pruning_dfs(NodeId start_node_index, bool mark_as_dele
 
                 double child_net_payoff = strong_pruning_payoff_[neighbor_node] - edge_cost;
 
-                if (child_net_payoff <= 1e-9) {
+                if (child_net_payoff <= 0.0) {
                     if (mark_as_deleted) {
                         mark_nodes_as_deleted(neighbor_node, current_node, local_node_queue);
                     }
@@ -219,11 +219,11 @@ NodeId StrongPruner::find_best_component_root(ClusterId component_index,
         double parent_val_without_current = strong_pruning_payoff_[parent_node];
         double current_node_net_payoff = strong_pruning_payoff_[current_node] - parent_edge_cost;
 
-        if (current_node_net_payoff > 1e-9) {
+        if (current_node_net_payoff > 0.0) {
             parent_val_without_current -= current_node_net_payoff;
         }
 
-        if (parent_val_without_current > parent_edge_cost + 1e-9) {
+        if (parent_val_without_current > parent_edge_cost) {
             double contribution_from_parent_side = parent_val_without_current - parent_edge_cost;
             strong_pruning_payoff_[current_node] += contribution_from_parent_side;
         }

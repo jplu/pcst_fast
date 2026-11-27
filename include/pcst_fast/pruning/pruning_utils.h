@@ -36,8 +36,9 @@ struct CSRGraph {
         uint32_t start = row_ptr[node];
         uint32_t end = row_ptr[node + 1];
         return NeighborsRange{
-            .begin_it = {&col_indices[start], &edge_costs[start]},
-            .end_it = {&col_indices[end], &edge_costs[end]}
+            // data() + offset: &vec[size()] would be an out-of-bounds access (UB).
+            .begin_it = {col_indices.data() + start, edge_costs.data() + start},
+            .end_it = {col_indices.data() + end, edge_costs.data() + end}
         };
     }
 };

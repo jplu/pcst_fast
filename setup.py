@@ -144,9 +144,10 @@ extra_compile_args = [
     "-pedantic",
     "-fPIC",
     "-DNDEBUG",
-    "-march=native",
+    # No -march=native: wheels must run on any CPU of the target architecture.
+    # No -ffast-math: the algorithm relies on infinities (finite-math-only breaks it)
+    # and on exact floating-point tie handling. Neither flag gave a measurable speed-up.
     "-fomit-frame-pointer",
-    "-ffast-math",
     "-flto",
 ]
 extra_link_args = []
@@ -164,13 +165,13 @@ if sys.platform == "win32":
     ]
     extra_link_args = []
 elif sys.platform == "darwin":
+    # Apple Clang does not support -fopenmp; the code builds without OpenMP
+    # (the strong pruner then processes components sequentially).
     extra_compile_args.extend([
         "-std=c++23",
-        "-fopenmp",
         "-mmacosx-version-min=10.15",
     ])
     extra_link_args.extend([
-        "-fopenmp",
         "-stdlib=libc++",
         "-mmacosx-version-min=10.15",
     ])
@@ -211,7 +212,7 @@ setuptools.setup(
     long_description=long_description,
     long_description_content_type="text/markdown",
     ext_modules=ext_modules,
-    python_requires='>=3.9',
+    python_requires='>=3.10',
     setup_requires=[f'pybind11>=2.10'],
     cmdclass={'build_ext': build_ext},
     zip_safe=False,

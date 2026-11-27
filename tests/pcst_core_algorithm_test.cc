@@ -7,6 +7,8 @@
 #include <vector>
 #include <utility>
 #include <span>
+#include <limits>
+#include <type_traits>
 
 #include "gtest/gtest.h"
 
@@ -38,3 +40,22 @@ TEST_F(PCSTCoreAlgorithmTest, ConstructorThrowsOnNegativePrize) {
 
     EXPECT_THROW(PCSTCoreAlgorithm(graph, 1, &logger), std::invalid_argument);
 }
+TEST_F(PCSTCoreAlgorithmTest, ConstructorThrowsOnNaNPrizeOrCost) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<std::pair<NodeId, NodeId>> edges_vec = {{0, 1}};
+    std::vector<double> prizes_vec = {1.0, nan};
+    std::vector<double> costs_vec = {1.0};
+    GraphData graph{std::span(edges_vec), std::span(prizes_vec), std::span(costs_vec), kInvalidNodeId};
+    EXPECT_THROW(PCSTCoreAlgorithm(graph, 1, &logger), std::invalid_argument);
+
+    prizes_vec = {1.0, 1.0};
+    costs_vec = {nan};
+    EXPECT_THROW(PCSTCoreAlgorithm(graph, 1, &logger), std::invalid_argument);
+}
+
+// The algorithm keeps a reference to the graph: temporaries must be rejected at compile time,
+// and the class is movable but not assignable (reference member).
+static_assert(!std::is_constructible_v<PCSTCoreAlgorithm, GraphData, int, Logger*>);
+static_assert(std::is_constructible_v<PCSTCoreAlgorithm, const GraphData&, int, Logger*>);
+static_assert(std::is_move_constructible_v<PCSTCoreAlgorithm>);
+static_assert(!std::is_move_assignable_v<PCSTCoreAlgorithm>);

@@ -93,14 +93,9 @@ PruningResult GWPruner::prune(const PruningInput& input) {
                 mark_clusters_as_necessary_from_node(active_side_node);
                 mark_clusters_as_necessary_from_node(inactive_side_node);
             } else {
-                bool inactive_is_root = (inactive_side_node == input_->graph.root && input_->graph.root != kInvalidNodeId);
-                if (inactive_is_root) {
-                    final_edges.push_back(current_edge_index);
-                    mark_clusters_as_necessary_from_node(active_side_node);
-                    mark_clusters_as_necessary_from_node(inactive_side_node);
-                } else {
-                    mark_nodes_as_deleted(inactive_side_node, active_side_node);
-                }
+                // Merges into the root cluster never produce inactive-merge events (see
+                // PCSTCoreAlgorithm::merge_clusters), so the root side cannot be deleted here.
+                mark_nodes_as_deleted(inactive_side_node, active_side_node);
             }
         }
     }

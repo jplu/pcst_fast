@@ -51,17 +51,18 @@ PCSTCoreAlgorithm::PCSTCoreAlgorithm(const GraphData& graph,
     }
 
     for (size_t i = 0; i < num_nodes; ++i) {
-        if (graph_.prizes[i] < 0.0) {
-            logger_->log(LogLevel::ERROR, "Prize for node {} ({}) is negative.", i, graph_.prizes[i]);
-            throw std::invalid_argument(std::format("Prize for node {} ({}) is negative.", i, graph_.prizes[i]));
+        // !(x >= 0) rejects both negative values and NaN with a single comparison.
+        if (!(graph_.prizes[i] >= 0.0)) {
+            logger_->log(LogLevel::ERROR, "Prize for node {} ({}) is negative or NaN.", i, graph_.prizes[i]);
+            throw std::invalid_argument(std::format("Prize for node {} ({}) is negative or NaN.", i, graph_.prizes[i]));
         }
     }
 
     for (size_t i = 0; i < num_edges; ++i) {
         const double cost = graph_.costs[i];
-        if (cost < 0.0) {
-            logger_->log(LogLevel::ERROR, "Cost for edge {} ({}) is negative.", i, cost);
-            throw std::invalid_argument(std::format("Cost for edge {} ({}) is negative.", i, cost));
+        if (!(cost >= 0.0)) {
+            logger_->log(LogLevel::ERROR, "Cost for edge {} ({}) is negative or NaN.", i, cost);
+            throw std::invalid_argument(std::format("Cost for edge {} ({}) is negative or NaN.", i, cost));
         }
         
         const NodeId u = graph_.edges[i].first;
@@ -216,7 +217,9 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
             break;
         }
 
-        if (edge_event_time <= cluster_event_time + eps_) {
+        // Strict comparison (as in the original pcst_fast): on ties the cluster deactivation is
+        // processed first. A tolerance here would favour merges and could move time backwards.
+        if (edge_event_time < cluster_event_time) {
             stats_.total_num_edge_events++;
             current_time_ = edge_event_time;
 
@@ -286,7 +289,8 @@ void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_par
 
     double remainder = current_edge_cost - sum_current - sum_other;
 
-    if (remainder <= eps_ * current_edge_cost || std::fabs(remainder) < eps_) {
+    // Relative tolerance only, so that the result does not depend on the scale of the input.
+    if (remainder < eps_ * current_edge_cost || remainder == 0.0) {
         stats_.total_num_merge_events++;
         phase1_result_edges_.push_back(edge_index);
 
@@ -374,7 +378,9 @@ ClusterId PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cl
 
     if (cluster1_active && cluster2_active) {
         stats_.num_active_active_merge_events++;
-    } else {
+    } else if (!cluster_contains_root_[cluster1_active ? cluster2_idx : cluster1_idx]) {
+        // Merges into the root cluster are not inactive-merge events: the root cluster is always
+        // part of the solution, so GW pruning must never cut it off (original pcst_fast behaviour).
         stats_.num_active_inactive_merge_events++;
 
         ClusterId active_original_cluster_idx = cluster1_active ? cluster1_idx : cluster2_idx;

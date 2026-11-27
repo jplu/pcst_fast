@@ -25,11 +25,11 @@ public:
         pos_.assign(max_index, -1);
     }
 
-    FORCE_INLINE [[nodiscard]] bool is_empty() const noexcept {
+    [[nodiscard]] FORCE_INLINE bool is_empty() const noexcept {
         return heap_.empty();
     }
 
-    FORCE_INLINE [[nodiscard]] std::optional<std::pair<ValueType, IndexType>> get_min() const {
+    [[nodiscard]] FORCE_INLINE std::optional<std::pair<ValueType, IndexType>> get_min() const {
         if (heap_.empty()) return std::nullopt;
         return std::make_pair(heap_.front().value, heap_.front().index);
     }

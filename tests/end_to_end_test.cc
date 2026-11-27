@@ -15,6 +15,8 @@
 #include <memory>
 #include <algorithm>
 #include <iostream>
+#include <limits>
+#include <random>
 
 #include "gtest/gtest.h"
 #include "test_helpers.h"
@@ -482,4 +484,92 @@ TEST(EndToEndTest, Simple8TestUnrootedStrongPruning) {
     const int edge_result[] = {0};
 
     RunAlgo(edges, prizes, costs, kInvalidNodeId, 1, PruningMethod::kStrong, node_result, edge_result);
+}
+
+// ---------------------------------------------------------------------------
+// Non-regression tests
+// ---------------------------------------------------------------------------
+
+// GW pruning, rooted: node 1 joins the root at t=1, then node 2 joins the root
+// cluster at t=3 through edge (1,2), whose root-side endpoint is not the root itself.
+// The root (and node 1) used to be deleted, leaving {2}.
+TEST(EndToEndTest, RootedGWKeepsRootWhenRootClusterHasGrown) {
+    std::vector<std::pair<int, int>> edges = {{0, 1}, {1, 2}};
+    const double prizes[] = {0, 10, 10};
+    const double costs[] = {1, 4};
+    const int node_result[] = {0, 1, 2};
+    const int edge_result[] = {0, 1};
+
+    RunAlgo(edges, prizes, costs, 0, 1, PruningMethod::kGW, node_result, edge_result);
+}
+
+// The edge becomes tight exactly when both clusters run out of budget (t=1).
+// Cluster deactivation must win the tie (original pcst_fast behaviour): keeping both
+// nodes would pay 2 for the edge to collect a prize of 1.
+TEST(EndToEndTest, TieBetweenEdgeAndDeactivationDeactivatesFirst) {
+    std::vector<std::pair<int, int>> edges = {{0, 1}};
+    const double prizes[] = {1, 1};
+    const double costs[] = {2};
+    const int node_result[] = {1};
+
+    RunAlgo(edges, prizes, costs, kInvalidNodeId, 1, PruningMethod::kGW, node_result);
+}
+
+// An infinite prize must not break the main loop (used to crash with -ffast-math).
+TEST(EndToEndTest, InfinitePrizeOnIsolatedNodeTerminates) {
+    std::vector<std::pair<int, int>> edges = {{0, 1}};
+    const double prizes[] = {0, 2, std::numeric_limits<double>::infinity()};
+    const double costs[] = {1};
+    const int node_result[] = {0, 1};
+    const int edge_result[] = {0};
+
+    RunAlgo(edges, prizes, costs, 0, 1, PruningMethod::kGW, node_result, edge_result);
+}
+
+namespace {
+PruningResult RunScaled(const std::vector<std::pair<NodeId, NodeId>>& edges,
+                        std::vector<double> prizes, std::vector<double> costs,
+                        NodeId root, int target, double scale, PruningMethod method) {
+    for (double& p : prizes) p *= scale;
+    for (double& c : costs) c *= scale;
+    test_utils::NullLogger logger;
+    GraphData graph{std::span<const std::pair<NodeId, NodeId>>(edges), std::span<const double>(prizes),
+                    std::span<const double>(costs), root};
+    PCSTCoreAlgorithm core(graph, target, &logger);
+    CoreAlgorithmResult core_result = core.run();
+    std::unique_ptr<IPruner> pruner;
+    if (method == PruningMethod::kGW) pruner = std::make_unique<pruning::GWPruner>();
+    else pruner = std::make_unique<pruning::SimplePruner>();
+    PruningInput input{graph, core_result, &logger};
+    PruningResult result = pruner->prune(input);
+    std::sort(result.nodes.begin(), result.nodes.end());
+    std::sort(result.edges.begin(), result.edges.end());
+    return result;
+}
+}
+
+// Multiplying all prizes and costs by the same constant must not change the solution
+// (the merge test used to rely on an absolute epsilon of 1e-6).
+TEST(EndToEndTest, ResultIsScaleInvariant) {
+    std::mt19937_64 rng(7);
+    for (int it = 0; it < 200; ++it) {
+        const int n = 2 + static_cast<int>(rng() % 25);
+        std::vector<std::pair<NodeId, NodeId>> edges;
+        for (int v = 1; v < n; ++v) edges.push_back({static_cast<int>(rng() % v), v});
+        for (int k = 0; k < n; ++k) {
+            const int a = static_cast<int>(rng() % n), b = static_cast<int>(rng() % n);
+            if (a != b) edges.push_back({a, b});
+        }
+        std::vector<double> prizes(n), costs(edges.size());
+        for (double& p : prizes) p = std::uniform_real_distribution<double>(0.0, 10.0)(rng);
+        for (double& c : costs) c = std::uniform_real_distribution<double>(0.1, 10.0)(rng);
+        const NodeId root = (it % 2) ? kInvalidNodeId : static_cast<NodeId>(rng() % n);
+        const int target = (root == kInvalidNodeId) ? 1 : 0;
+        for (PruningMethod method : {PruningMethod::kSimple, PruningMethod::kGW}) {
+            PruningResult reference = RunScaled(edges, prizes, costs, root, target, 1.0, method);
+            PruningResult tiny = RunScaled(edges, prizes, costs, root, target, 1e-7, method);
+            ASSERT_EQ(reference.nodes, tiny.nodes) << "instance " << it;
+            ASSERT_EQ(reference.edges, tiny.edges) << "instance " << it;
+        }
+    }
 }
