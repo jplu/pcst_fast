@@ -526,6 +526,19 @@ TEST(EndToEndTest, InfinitePrizeOnIsolatedNodeTerminates) {
     RunAlgo(edges, prizes, costs, 0, 1, PruningMethod::kGW, node_result, edge_result);
 }
 
+// With denormal values, half of the remaining edge cost rounds to zero: the edge must be treated
+// as tight instead of being rescheduled at the same time forever (used to hang).
+TEST(EndToEndTest, DenormalCostsTerminate) {
+    std::vector<std::pair<int, int>> edges = {{0, 1}};
+    const double tiny = std::numeric_limits<double>::denorm_min();
+    const double prizes[] = {tiny, tiny};
+    const double costs[] = {tiny};
+    const int node_result[] = {0, 1};
+    const int edge_result[] = {0};
+
+    RunAlgo(edges, prizes, costs, kInvalidNodeId, 1, PruningMethod::kGW, node_result, edge_result);
+}
+
 namespace {
 PruningResult RunScaled(const std::vector<std::pair<NodeId, NodeId>>& edges,
                         std::vector<double> prizes, std::vector<double> costs,

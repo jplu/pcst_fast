@@ -19,9 +19,12 @@ PruningResult NoPruner::prune(const PruningInput& input) {
     std::vector<uint8_t> included(num_nodes, 0);
     result.nodes.reserve(num_nodes);
 
-    for (EdgeId edge_idx : result.edges) {
-        NodeId u = input.graph.edges[edge_idx].first;
-        NodeId v = input.graph.edges[edge_idx].second;
+    const std::vector<Phase1EdgeData>& data = input.core_result.phase1_edge_data;
+    const bool has_data = data.size() == result.edges.size();
+    for (size_t i = 0; i < result.edges.size(); ++i) {
+        const EdgeId edge_idx = result.edges[i];
+        const NodeId u = has_data ? data[i].u : input.graph.edges[edge_idx].first;
+        const NodeId v = has_data ? data[i].v : input.graph.edges[edge_idx].second;
 
         if (!included[u]) {
             included[u] = 1;

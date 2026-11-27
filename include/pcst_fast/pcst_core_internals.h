@@ -5,56 +5,66 @@
 
 namespace cluster_approx {
 
-// Pairing-heap node of an edge part (2 * num_edges in total), plus the part's flags. Values
-// are stored relative to the `child_offset` of their ancestors (lazy offsets, as in the
-// original pcst_fast). Exactly 32 bytes: the two parts of an edge share one cache line.
-struct alignas(32) EdgePartNode {
-    double value;           // pairing heap key (relative to the ancestors' child offsets)
-    double child_offset;    // pending offset to add to every descendant
-    int32_t sibling;        // next sibling (-1 if none)
-    int32_t child;          // first child (-1 if none)
-    int32_t left_up;        // previous sibling, or parent for a first child (-1 for a root)
-    uint8_t deleted;
-    uint8_t in_heap;
-};
-
-static_assert(sizeof(EdgePartNode) == 32);
-
-// Per-edge data needed by an edge event, on 32 bytes: endpoints and cost (copied once from the
-// input) and the value of each edge part at its next event.
+// Per-edge data: cost, endpoints, and the state of each edge part, encoded as
+// (version << 2) | (in_heap << 1) | deleted. `in_heap` means that the part has a pending event
+// (an entry of the event queue or of a parked list whose version matches).
 struct alignas(32) EdgeRec {
+    static constexpr uint32_t kDeleted = 1;
+    static constexpr uint32_t kInHeap = 2;
+    static constexpr uint32_t kVersionUnit = 4;
+
     double cost;
     NodeId endpoint[2];
-    double next_event_val[2];
+    uint32_t state[2];
+    uint32_t base_pauses[2];  // pause count on the part's path when its pending event was created
 };
 
 static_assert(sizeof(EdgeRec) == 32);
 
-// Cluster fields touched by every edge event (get_sum_on_edge_part and the event loop),
-// packed into 32 bytes so that one cache line serves a lookup.
+// Pending event of the queues: an edge part (`id` = part) or a cluster deactivation
+// (`id` = cluster). `key` is the event time computed when the entry was created; for edge parts
+// it assumed that the clusters containing the part keep growing. When a cluster pauses (it
+// deactivates and is later merged back into an active cluster), the events of its parts are
+// delayed by the pause. Pauses are accumulated along the merge tree like moats; the pause count
+// and sum on the part's path when its pending event was created are kept per part
+// (EdgeRec::base_pauses, base pause sums), so an entry is delayed when its path count changed.
+// Stale entries (older versions of a part's event, merged clusters) are skipped when popped.
+struct EventEntry {
+    double key;
+    int32_t id;
+    uint32_t version;
+};
+
+static_assert(sizeof(EventEntry) == 16);
+
+struct ParkedEntry {
+    EventEntry entry;
+    int32_t next;
+};
+
+// Cluster fields touched by edge events (path lookups), 32 bytes (two clusters per line).
 // `skip_up` doubles as the activity flag of a top-level cluster: a cluster that has been
 // merged has a non-negative skip pointer and is never active.
-struct ClusterHot {
+struct alignas(32) ClusterHot {
     static constexpr ClusterId kTopInactive = -1;
     static constexpr ClusterId kTopActive = -2;
 
     double skip_sum;           // moat sum along the skip_up pointer
-    double active_start_time;
-    double moat;
+    double skip_pause;         // pause sum along the skip_up pointer
+    double start_or_moat;      // active: time the cluster started growing; inactive: its moat
     ClusterId skip_up;         // >= 0: skip pointer of a merged cluster; otherwise kTop*
-    int32_t edge_parts_root;   // root of the cluster's pairing heap (-1 if empty)
+    uint32_t skip_pauses;      // number of pauses along the skip_up pointer
 };
 
 static_assert(sizeof(ClusterHot) == 32);
 
-// Cluster fields touched only by merges, growth events against inactive clusters and the final
-// extraction, packed so that a merge touches one cache line per merged cluster.
+// Cluster fields touched only by merges, inactive growth events and the final extraction.
 struct ClusterCold {
-    double active_end_time;
     double prize_sum;
     double subcluster_moat_sum;
+    double active_end_time;
     ClusterId merged_into;     // kInvalidClusterId for top-level clusters
-    uint8_t contains_root;
+    int32_t parked_head;       // events parked while the cluster is inactive (-1: none)
 };
 
 static_assert(sizeof(ClusterCold) == 32);

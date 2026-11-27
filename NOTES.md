@@ -72,55 +72,85 @@
 
 ## **Performance work (memory-latency bound core)**
 
-Profiling (rdtsc, gprof) on a 400x400 grid (160k nodes, 320k edges) showed that the core loop is
-bound by the latency of *dependent* random memory accesses (~100 ns each on the test VM once the
-working set exceeds a few MB): `ph_delete_min` walks ~9 children per call through a linked list,
-and every edge event touches cluster, edge and heap records scattered over ~60 MB.
+Profiling (rdtsc, gprof) on grids of 160k and 1M nodes showed that the core loop is bound by the
+latency of *dependent* random memory accesses (~100 ns each on the test VM once the working set
+exceeds a few MB). Work happened in two phases.
 
-Constraint: outputs must stay **bit-identical**, including tie-breaking (several tests, e.g.
-`Medium1TestRootedGWPruning`, pin results that depend on how ties and the floating-point lazy
-offsets of the pairing heap are resolved). Replacing the pairing heap was therefore ruled out;
-every change below keeps the exact sequence of heap operations. This was verified by a
-fingerprint of all pruner outputs over ~3000 random instances (integer and real valued,
-rooted/unrooted, self-loops, multi-edges) plus grids, in release and under ASan/UBSan.
+### Phase 1: bit-identical outputs (commit `58023c9`)
 
-*   **Layout:** an edge part is one 32-byte pairing-heap node (the two parts of an edge share a
-    cache line); per-edge data (cost, endpoints, next event values) is one 32-byte `EdgeRec`;
-    cluster fields used by every event are packed in a 32-byte `ClusterHot` (activity is encoded
-    in the `skip_up` field), merge-only fields in a 32-byte `ClusterCold`. A merge now touches one
-    line per merged cluster instead of ~5.
-*   **Memory-level parallelism:** data needed by an edge event (edge record, endpoint clusters,
-    heap neighbours of the other part, heap root of the other cluster) is prefetched as soon as
-    its address is known, so these misses overlap with the pointer chasing of `ph_delete_min`.
-    A speculative "shadow" walker follows, interleaved with the current event, the
-    cluster -> root -> children chain of the cluster predicted to hold the next event.
-*   **Huge pages:** large arrays use `HugePageAllocator` (2 MiB-aligned, `MADV_HUGEPAGE` on
-    Linux), which cuts TLB misses; it also skips zero-filling arrays that are fully overwritten.
-*   **4-ary heap:** storage shifted so that the 4 children of a node share one cache line.
-*   `ph_delete_min` fuses the first pairing pass with the traversal of the children list.
-*   `mark_nodes_as_good` no longer allocates an O(#clusters) visited array per call (the merge
-    history is a forest). `CoreAlgorithmResult::final_cluster_state` (32 MB of `Cluster` copies
-    for the benchmark) is replaced by `cluster_merged_into`, the only field GW pruning used.
-*   **Pruners:** shared filtering and an interleaved CSR adjacency (`AdjacencyGraph`); the strong
-    pruner works on flat arrays in BFS order (no per-component vectors or allocations, children
-    contiguous so payoff sums keep the adjacency order). OpenMP is no longer used or linked.
-*   Tried and dropped (no measurable gain): several shadow walkers on the top of the queue,
-    storing edges sorted by endpoint.
+Same pairing heaps and the same sequence of heap operations as before, so outputs are
+bit-identical; only the memory behaviour changed: 32-byte heap nodes / edge / cluster records,
+prefetching of the data an event will need, a speculative "shadow" walk of the next event's heap,
+huge pages, a cache-line-aligned 4-ary heap, flat-array pruners. About x1.7 on the core.
 
-Measured speed-up (same machine, A/B interleaved, noisy VM): core x1.6-1.8 on the 160k-node grid;
-Python end-to-end x1.7-1.9 on a 1M-node / 2M-edge grid (e.g. 16.5 s -> 8.8 s, no pruning).
+### Phase 2: event queue redesign (current)
+
+The per-cluster pairing heaps (and the heap of clusters) were replaced by **one monotone radix
+queue of edge-part events** (`MonotoneRadixQueue`, radix 256; event times never go back, so
+push/pop are amortised O(1) with sequential memory accesses only):
+
+*   **Lazy decrease-key:** an edge part's state carries a version; a new event pushes a new entry
+    and older entries are skipped when popped. Deleted parts are invalidated the same way.
+*   **Pauses instead of heap offsets:** a deactivated cluster's parts stop progressing; when it is
+    merged back into an active cluster, their events are delayed by the time it was inactive.
+    Pauses are recorded on the merge tree and accumulated by the same path compression as moats,
+    with an exact pause *count*: an entry whose path count changed since it was created is pushed
+    back with the delay added.
+*   **Parking:** events popped while their cluster is inactive are parked on the cluster and pushed
+    back (delayed) when it resumes. Events of nodes known to be in the root cluster are dropped
+    (the root cluster never grows again).
+*   **Free merges:** merging clusters moves no entries.
+*   **Prefetch pipeline:** the queue exposes the entries that will be popped next, so their edge
+    records and endpoint clusters are fetched one to several events ahead. (Deeper stages that
+    *load* data in order to prefetch further were slower: they stall.)
+*   **Deactivations** use a second radix queue (FIFO on equal times, which keeps the documented
+    tie rule of `TieBetweenEdgeAndDeactivationDeactivatesFirst`), with lazy invalidation of merged
+    clusters. It is peeked without being reorganised, so that later pushes stay monotone.
+*   Compact records: 16-byte queue entries (pause bases kept per part), 32-byte `EdgeRec`,
+    32-byte `ClusterHot` (one field holds the start time of an active cluster or the moat of an
+    inactive one) and `ClusterCold`.
+*   **Pruners:** the core records each phase-1 edge's endpoints, cost and inactive-merge event
+    (`CoreAlgorithmResult::phase1_edge_data`, optional: hand-built results fall back to the input),
+    so the pruners read them sequentially; the adjacency is built with a stable LSD radix sort
+    (sequential passes instead of one random read-modify-write per entry; same row order as before).
+
+**Behaviour:** all tests pass with unchanged inputs and expected outputs. On ~3000 random
+instances, outputs are identical to the previous version on every real-valued instance; on
+integer-valued instances, ties between simultaneous events are resolved differently (different but
+valid solutions; total PCST objective vs before: none +0.46%, simple +0.31%, gw -0.05%,
+strong -0.05%). Also verified on edge cases (infinite prizes/costs, zero costs/prizes, huge and
+tiny values, self-loops, multi-edges, empty graphs) and under ASan/UBSan.
+
+**Bug fixed (present since the original refactoring):** with denormal values (e.g. costs of
+`5e-324`), half of a remaining edge cost rounds to zero, the edge was rescheduled at the same time
+forever and the call never returned (unrooted). An edge whose next event would not advance time is
+now treated as tight. Covered by `DenormalCostsTerminate`.
+
+**Measured (Python, shuffled edges, noisy VM; baseline = `ef53e5b`):**
+
+| Graph | Mode | Baseline | Phase 1 | Current |
+| :-- | :-- | --: | --: | --: |
+| 160k nodes / 320k edges | unrooted, none | 1419 ms | 970 ms | 527 ms |
+| 160k nodes / 320k edges | rooted, gw | 1217 ms | 917 ms | 524 ms |
+| 1M nodes / 2M edges | unrooted, none | 17.2 s | 9.0 s | 4.9 s |
+| 1M nodes / 2M edges | unrooted, strong | 17.1 s | 13.8 s | 6.4 s |
+| 1M nodes / 2M edges | rooted, strong | 13.8 s | 6.8 s | 4.1 s |
+
+Tried and dropped (no measurable gain): several speculative walkers; storing edges sorted by
+endpoint; per-cluster array heaps with lazy decrease-key; bulk loading of the queues; contiguous
+per-cluster parked blocks; prefetching the parked events on resume.
 
 ## **Remaining Improvements**
 
 **I. Performance & Latency**
 
 1.  **Data Structures:**
-    *   **Priority Queues (done):** `PriorityQueue` is now an indexed 4-ary heap (position array for O(log N) update/delete, linear-time `build_heap` at initialisation).
+    *   **Event queues (done):** monotone radix queues (see "Performance work" above).
     *   **Pairing Heap (`PairingHeap`)**: Known for good *amortized* performance, especially with decrease-key. However, `delete_min` can have higher worst-case cost due to the multi-pass merge. For specific usage patterns, a simpler binary heap or d-ary heap might offer more consistent performance, *if* decrease-key isn't the bottleneck. Replacing it would require careful reimplementation to match the offset logic.
-    *   **Profiling (done):** see "Performance work" above. The remaining cost is dominated by `ph_delete_min` (~40%) and edge events (~30%), both latency bound. Going further requires a different heap, i.e. accepting different (still valid) tie-breaking.
+    *   **Profiling (done):** see "Performance work" above. The remaining cost is spread over path walks, edge-event handling, merges and queue redistributions, all latency bound.
 
 2.  **Memory Allocation & Locality:**
-    *   **Pairing heap nodes (done):** the pairing heap is inlined in `PCSTCoreAlgorithm` (`ph_*` methods) and its nodes are the 32-byte `EdgePartNode` records indexed by edge part, with no per-node allocation.
+    *   **Pairing heaps (removed):** replaced by the event queue; no per-node allocation remains.
     *   **`std::vector` Reallocations:** Vectors like `clusters_`, `edge_parts_`, `inactive_merge_events_`, etc., can reallocate. While `reserve` is used in `initialize`, accurately predicting the final size (especially for `clusters_` which grows during merges) is hard. Over-reserving wastes memory, under-reserving causes copies. Custom allocators or alternative containers (like `std::deque` if locality isn't paramount but reallocations are costly) could be considered, but likely offer minor gains compared to node allocation.
 
 3.  **Algorithm Internals:**
@@ -173,7 +203,7 @@ Python end-to-end x1.7-1.9 on a 1M-node / 2M-edge grid (e.g. 16.5 s -> 8.8 s, no
 
 | Category        | Improvement Area                                     | Potential Benefit           | Difficulty/Trade-off                     |
 | :-------------- | :--------------------------------------------------- | :-------------------------- | :--------------------------------------- |
-| **Performance** | Profile & Optimize Data Structures (Heaps/Queues)    | Latency Reduction           | Done (4-ary heap, inlined pairing heap)  |
+| **Performance** | Profile & Optimize Data Structures (Heaps/Queues)    | Latency Reduction           | Done (monotone radix event queues)       |
 |                 | Optimize Pruning Graph Traversals                    | Latency                     | Minor gains likely, complex              |
 |                 | Python Output Views (avoid copy)                     | Latency (large results)     | Higher pybind11 complexity             |
 | **Memory**      | Pruning w/o Adjacency List                           | Lower Memory (Pruning)      | Higher algorithm complexity            |

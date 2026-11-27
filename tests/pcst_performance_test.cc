@@ -11,9 +11,6 @@
 #include <vector>
 #include <memory>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace cluster_approx {
 namespace {
@@ -83,17 +80,7 @@ GraphData generate_grid_graph(
 
 } // namespace
 
-class PCSTPerformanceTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-#ifdef _OPENMP
-        int max_threads = omp_get_max_threads();
-        std::cout << "[   INFO    ] OpenMP is ENABLED. Max threads available: " << max_threads << "\n";
-#else
-        std::cout << "[   INFO    ] OpenMP is DISABLED. Pruning will run sequentially.\n";
-#endif
-    }
-};
+class PCSTPerformanceTest : public ::testing::Test {};
 
 TEST_F(PCSTPerformanceTest, UnrootedGridBenchmark_Large) {
     // 400x400 grid yields 160,000 nodes and roughly 319,200 edges
@@ -147,9 +134,9 @@ TEST_F(PCSTPerformanceTest, UnrootedGridBenchmark_Large) {
         EXPECT_GE(result.nodes.size(), 0);
     }
 
-    // Evaluate StrongPruner (Exercises multi-threaded disjoint component traversal)
+    // Evaluate StrongPruner
     {
-        Timer timer("Strong Pruning (Parallel Component DFS)");
+        Timer timer("Strong Pruning");
         pruning::StrongPruner pruner;
         auto result = pruner.prune(pruning_input);
         EXPECT_GE(result.nodes.size(), 0);

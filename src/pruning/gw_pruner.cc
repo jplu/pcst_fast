@@ -33,26 +33,27 @@ PruningResult GWPruner::prune(const PruningInput& input) {
     merged_into_ = &core.cluster_merged_into;
     cluster_necessary_.assign(core.cluster_merged_into.size(), 0);
 
-    const std::vector<EdgeId> intermediate_edges = filter_phase1_edges(graph, core);
+    const std::vector<IntermediateEdge> intermediate_edges = filter_phase1_edges(graph, core);
     if (intermediate_edges.empty()) {
         return { build_final_node_set(num_nodes, node_deleted_, core.initial_node_filter), {} };
     }
 
-    build_adjacency_graph(intermediate_edges, graph, neighbors_);
+    build_adjacency_graph(intermediate_edges, num_nodes, neighbors_);
 
     std::vector<EdgeId> final_edges;
     final_edges.reserve(intermediate_edges.size());
 
     for (size_t i = intermediate_edges.size(); i-- > 0;) {
-        const EdgeId current_edge_index = intermediate_edges[i];
-        const NodeId u = graph.edges[current_edge_index].first;
-        const NodeId v = graph.edges[current_edge_index].second;
+        const IntermediateEdge& edge = intermediate_edges[i];
+        const EdgeId current_edge_index = edge.id;
+        const NodeId u = edge.u;
+        const NodeId v = edge.v;
 
         if (node_deleted_[u] && node_deleted_[v]) {
             continue;
         }
 
-        const EventId merge_event_id = core.edge_inactive_merge_event_ids[current_edge_index];
+        const EventId merge_event_id = edge.inactive_merge_event;
 
         if (merge_event_id == kInvalidEventId) {
             final_edges.push_back(current_edge_index);

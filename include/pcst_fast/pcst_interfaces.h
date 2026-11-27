@@ -26,8 +26,20 @@ struct GraphData {
     NodeId root = kInvalidNodeId;
 };
 
+// Data of a phase-1 edge, recorded by the core algorithm when the edge is selected.
+struct Phase1EdgeData {
+    NodeId u;
+    NodeId v;
+    double cost;
+    EventId inactive_merge_event;  // index in inactive_merge_events, or kInvalidEventId
+};
+
 struct CoreAlgorithmResult {
     std::vector<EdgeId> phase1_edges;
+    // Optional, parallel to phase1_edges (filled by PCSTCoreAlgorithm): lets the pruners read the
+    // selected edges sequentially instead of looking them up in the input. When its size does
+    // not match phase1_edges, the pruners use the graph and edge_inactive_merge_event_ids.
+    std::vector<Phase1EdgeData> phase1_edge_data;
     std::vector<uint8_t> initial_node_filter;
     std::vector<EventId> edge_inactive_merge_event_ids;
     std::vector<InactiveMergeEvent> inactive_merge_events;

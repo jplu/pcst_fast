@@ -14,7 +14,11 @@ PruningResult SimplePruner::prune(const PruningInput& input) {
     PruningResult result;
     size_t num_nodes = input.graph.prizes.size();
 
-    result.edges = filter_phase1_edges(input.graph, input.core_result);
+    const std::vector<IntermediateEdge> edges = filter_phase1_edges(input.graph, input.core_result);
+    result.edges.reserve(edges.size());
+    for (const IntermediateEdge& edge : edges) {
+        result.edges.push_back(edge.id);
+    }
     input.logger->log(LogLevel::DEBUG, "SimplePruning: Filtered phase1 edges down to {} intermediate edges.", result.edges.size());
 
     std::vector<uint8_t> node_deleted(num_nodes, 0);

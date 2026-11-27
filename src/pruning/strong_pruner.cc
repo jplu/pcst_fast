@@ -25,13 +25,13 @@ PruningResult StrongPruner::prune(const PruningInput& input) {
 
     node_deleted_.assign(num_nodes, 0);
 
-    const std::vector<EdgeId> intermediate_edges = filter_phase1_edges(graph, core);
+    const std::vector<IntermediateEdge> intermediate_edges = filter_phase1_edges(graph, core);
     if (intermediate_edges.empty()) {
         return { build_final_node_set(num_nodes, node_deleted_, core.initial_node_filter), {} };
     }
 
     graph_ = &graph;
-    build_adjacency_graph(intermediate_edges, graph, neighbors_);
+    build_adjacency_graph(intermediate_edges, num_nodes, neighbors_);
     node_visited_.assign(num_nodes, 0);
 
     const NodeId root = graph.root;
@@ -61,11 +61,9 @@ PruningResult StrongPruner::prune(const PruningInput& input) {
 
     std::vector<EdgeId> final_edges;
     final_edges.reserve(intermediate_edges.size());
-    for (EdgeId edge_idx : intermediate_edges) {
-        const NodeId u = graph.edges[edge_idx].first;
-        const NodeId v = graph.edges[edge_idx].second;
-        if (!node_deleted_[u] && !node_deleted_[v]) {
-            final_edges.push_back(edge_idx);
+    for (const IntermediateEdge& edge : intermediate_edges) {
+        if (!node_deleted_[edge.u] && !node_deleted_[edge.v]) {
+            final_edges.push_back(edge.id);
         }
     }
 
