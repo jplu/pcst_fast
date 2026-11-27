@@ -8,6 +8,20 @@
 namespace cluster_approx {
 namespace pruning {
 
+std::vector<EdgeId> filter_phase1_edges(const GraphData& graph,
+                                        const CoreAlgorithmResult& core_result) {
+    const std::vector<uint8_t>& good = core_result.initial_node_filter;
+    std::vector<EdgeId> edges;
+    edges.reserve(core_result.phase1_edges.size());
+    for (EdgeId edge_idx : core_result.phase1_edges) {
+        const auto& edge = graph.edges[edge_idx];
+        if (good[edge.first] && good[edge.second]) {
+            edges.push_back(edge_idx);
+        }
+    }
+    return edges;
+}
+
 std::vector<NodeId> build_final_node_set(
     size_t num_nodes,
     const std::vector<uint8_t>& node_deleted_filter,
@@ -16,64 +30,45 @@ std::vector<NodeId> build_final_node_set(
     assert(initial_node_filter.size() == num_nodes);
 
     std::vector<NodeId> final_nodes;
-    final_nodes.reserve(num_nodes);
-
     for (NodeId i = 0; i < static_cast<NodeId>(num_nodes); ++i) {
         if (initial_node_filter[i] && !node_deleted_filter[i]) {
             final_nodes.push_back(i);
         }
     }
-
     return final_nodes;
 }
 
-CSRGraph build_adjacency_list_csr(
-    const std::vector<EdgeId>& edges,
-    const GraphData& graph) {
-    
-    size_t num_nodes = graph.prizes.size();
-    CSRGraph csr;
-    csr.row_ptr.assign(num_nodes + 1, 0);
+void build_adjacency_graph(const std::vector<EdgeId>& edges,
+                           const GraphData& graph,
+                           AdjacencyGraph& out) {
+    const size_t num_nodes = graph.prizes.size();
+    std::vector<uint32_t>& row_ptr = out.row_ptr;
+    row_ptr.assign(num_nodes + 1, 0);
 
-    // Step 1: Count degrees
-    std::vector<uint32_t> degrees(num_nodes, 0);
+    // Degrees, shifted by one so that the prefix sum directly yields the row starts.
     for (EdgeId edge_idx : edges) {
         const auto& edge = graph.edges[edge_idx];
-        degrees[edge.first]++;
-        degrees[edge.second]++;
+        row_ptr[edge.first + 1]++;
+        row_ptr[edge.second + 1]++;
     }
-
-    // Step 2: Establish base row index pointers leveraging degrees array as tracking offsets implicitly
-    uint32_t sum = 0;
     for (size_t i = 0; i < num_nodes; ++i) {
-        csr.row_ptr[i] = sum;
-        uint32_t deg = degrees[i];
-        degrees[i] = sum;
-        sum += deg;
+        row_ptr[i + 1] += row_ptr[i];
     }
-    csr.row_ptr[num_nodes] = sum;
 
-    csr.col_indices.resize(sum);
-    csr.edge_costs.resize(sum);
+    out.neighbors.resize(row_ptr[num_nodes]);
+    AdjacencyGraph::Neighbor* const neighbors = out.neighbors.data();
 
-    // Step 3: Contiguously write neighbor indices directly bypassing vector offset copies
+    // Fill using row_ptr[node] as the insertion cursor, then shift back.
     for (EdgeId edge_idx : edges) {
         const auto& edge = graph.edges[edge_idx];
-        double cost = graph.costs[edge_idx];
-        NodeId u = edge.first;
-        NodeId v = edge.second;
-
-        uint32_t u_pos = degrees[u]++;
-        uint32_t v_pos = degrees[v]++;
-
-        csr.col_indices[u_pos] = v;
-        csr.edge_costs[u_pos] = cost;
-
-        csr.col_indices[v_pos] = u;
-        csr.edge_costs[v_pos] = cost;
+        const double cost = graph.costs[edge_idx];
+        neighbors[row_ptr[edge.first]++] = {edge.second, cost};
+        neighbors[row_ptr[edge.second]++] = {edge.first, cost};
     }
-
-    return csr;
+    for (size_t i = num_nodes; i > 0; --i) {
+        row_ptr[i] = row_ptr[i - 1];
+    }
+    row_ptr[0] = 0;
 }
 
 }

@@ -2,104 +2,68 @@
 #include "pcst_fast/pruning/pruning_utils.h"
 
 #include <vector>
-#include <stdexcept>
 #include <cassert>
-#include <limits>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace cluster_approx {
 namespace pruning {
 
+// The phase-1 edges form a forest (every merge joins two distinct clusters), so every
+// component is a tree and traversals only need to skip the parent.
+//
+// Results are identical to the original recursive formulation: a node's payoff is its prize
+// plus the positive net payoffs of its children, accumulated in adjacency order; the best-root
+// search visits nodes in the same (stack) order, so ties are resolved identically.
+
 PruningResult StrongPruner::prune(const PruningInput& input) {
-    input_ = &input;
-    logger_ = input.logger;
-    assert(logger_ != nullptr);
-    num_nodes_ = input.graph.prizes.size();
+    Logger* logger = input.logger;
+    assert(logger != nullptr);
+    const GraphData& graph = input.graph;
+    const CoreAlgorithmResult& core = input.core_result;
+    const size_t num_nodes = graph.prizes.size();
 
-    logger_->log(LogLevel::INFO, "Applying StrongPruning strategy.");
+    logger->log(LogLevel::INFO, "Applying StrongPruning strategy.");
 
-    std::vector<EdgeId> intermediate_edges;
-    intermediate_edges.reserve(input.core_result.phase1_edges.size());
-    for (EdgeId edge_idx : input.core_result.phase1_edges) {
-        NodeId u = input.graph.edges[edge_idx].first;
-        NodeId v = input.graph.edges[edge_idx].second;
+    node_deleted_.assign(num_nodes, 0);
 
-        if (input.core_result.initial_node_filter[u] && input.core_result.initial_node_filter[v]) {
-            intermediate_edges.push_back(edge_idx);
-        }
-    }
-
+    const std::vector<EdgeId> intermediate_edges = filter_phase1_edges(graph, core);
     if (intermediate_edges.empty()) {
-        std::vector<uint8_t> temp_deleted(num_nodes_, 0);
-        return { build_final_node_set(num_nodes_, temp_deleted, input.core_result.initial_node_filter), {} };
+        return { build_final_node_set(num_nodes, node_deleted_, core.initial_node_filter), {} };
     }
 
-    node_deleted_.assign(num_nodes_, 0);
-    final_component_label_.assign(num_nodes_, kInvalidClusterId);
-    final_components_.clear();
-    root_component_index_ = kInvalidClusterId;
-    
-    strong_pruning_parent_.assign(num_nodes_, {kInvalidNodeId, 0.0});
-    strong_pruning_payoff_.assign(num_nodes_, -1.0);
-    
-    neighbors_ = build_adjacency_list_csr(intermediate_edges, input.graph);
-    std::vector<NodeId> global_dfs_stack2;
+    graph_ = &graph;
+    build_adjacency_graph(intermediate_edges, graph, neighbors_);
+    node_visited_.assign(num_nodes, 0);
 
-    for (NodeId i = 0; i < static_cast<NodeId>(num_nodes_); ++i) {
-        uint32_t csr_start = neighbors_.row_ptr[i];
-        uint32_t csr_end = neighbors_.row_ptr[i + 1];
-        bool has_edges = (csr_start != csr_end);
+    const NodeId root = graph.root;
 
-        if ((has_edges || (static_cast<size_t>(i) < input.core_result.initial_node_filter.size() && input.core_result.initial_node_filter[i])) && 
-            final_component_label_[i] == kInvalidClusterId) {
-            final_components_.emplace_back();
-            ClusterId current_component_idx = final_components_.size() - 1;
-            label_final_component(i, current_component_idx, global_dfs_stack2);
+    for (NodeId i = 0; i < static_cast<NodeId>(num_nodes); ++i) {
+        // Isolated nodes (good nodes without edges) are single-node components: nothing to prune.
+        if (node_visited_[i] || !neighbors_.has_neighbors(i)) {
+            continue;
         }
-    }
 
-    std::vector<ClusterId> valid_components;
-    valid_components.reserve(final_components_.size());
-    for (ClusterId comp_idx = 0; comp_idx < static_cast<ClusterId>(final_components_.size()); ++comp_idx) {
-        if (!final_components_[comp_idx].empty()) valid_components.push_back(comp_idx);
-    }
+        const bool contains_root = build_tree(i, root);
+        for (NodeId node : order_) {
+            node_visited_[node] = 1;
+        }
 
-    // Process components fully in parallel. Node ownership is strictly disjoint per thread loop structure avoiding races entirely.
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic)
-    #endif
-    for (int i = 0; i < static_cast<int>(valid_components.size()); ++i) {
-        ClusterId comp_idx = valid_components[i];
-        
-        std::vector<std::pair<bool, NodeId>> local_dfs_stack;
-        std::vector<NodeId> local_dfs_stack2;
-        std::vector<NodeId> local_node_queue;
-
-        if (comp_idx == root_component_index_) {
-            assert(input_->graph.root != kInvalidNodeId);
-            for (NodeId node : final_components_[comp_idx]) {
-                strong_pruning_parent_[node] = {kInvalidNodeId, 0.0};
-                strong_pruning_payoff_[node] = -1.0;
-            }
-            strong_pruning_dfs(input_->graph.root, true, local_dfs_stack, local_node_queue);
+        if (contains_root) {
+            if (i != root) build_tree(root, root);
+            compute_payoffs();
         } else {
-            NodeId best_root = find_best_component_root(comp_idx, local_dfs_stack, local_dfs_stack2);
-            for (NodeId node : final_components_[comp_idx]) {
-                strong_pruning_parent_[node] = {kInvalidNodeId, 0.0};
-                strong_pruning_payoff_[node] = -1.0;
-            }
-            strong_pruning_dfs(best_root, true, local_dfs_stack, local_node_queue);
+            compute_payoffs();
+            const int32_t best_root = find_best_root();
+            if (best_root != 0) build_tree(order_[best_root], root);
+            compute_payoffs();  // the best-root search modified the payoffs
         }
+        delete_cut_subtrees();
     }
 
     std::vector<EdgeId> final_edges;
     final_edges.reserve(intermediate_edges.size());
     for (EdgeId edge_idx : intermediate_edges) {
-        NodeId u = input.graph.edges[edge_idx].first;
-        NodeId v = input.graph.edges[edge_idx].second;
+        const NodeId u = graph.edges[edge_idx].first;
+        const NodeId v = graph.edges[edge_idx].second;
         if (!node_deleted_[u] && !node_deleted_[v]) {
             final_edges.push_back(edge_idx);
         }
@@ -107,169 +71,107 @@ PruningResult StrongPruner::prune(const PruningInput& input) {
 
     PruningResult result;
     result.edges = std::move(final_edges);
-    result.nodes = build_final_node_set(num_nodes_, node_deleted_, input.core_result.initial_node_filter);
-
-    input_ = nullptr;
-    logger_ = nullptr;
-
+    result.nodes = build_final_node_set(num_nodes, node_deleted_, core.initial_node_filter);
+    graph_ = nullptr;
     return result;
 }
 
-void StrongPruner::label_final_component(NodeId start_node_index, ClusterId component_index, std::vector<NodeId>& dfs_stack2) {
-    dfs_stack2.clear();
-    dfs_stack2.push_back(start_node_index);
-    final_component_label_[start_node_index] = component_index;
+bool StrongPruner::build_tree(NodeId start, NodeId root) {
+    const double* const prizes = graph_->prizes.data();
+    order_.clear();
+    parent_.clear();
+    parent_cost_.clear();
+    prize_.clear();
+    children_end_.clear();
 
-    while (!dfs_stack2.empty()) {
-        NodeId current_node = dfs_stack2.back();
-        dfs_stack2.pop_back();
+    order_.push_back(start);
+    parent_.push_back(-1);
+    parent_cost_.push_back(0.0);
+    prize_.push_back(prizes[start]);
+    bool contains_root = (start == root);
 
-        final_components_[component_index].push_back(current_node);
-        if (current_node == input_->graph.root) {
-            root_component_index_ = component_index;
+    NodeId parent_node = kInvalidNodeId;
+    for (size_t x = 0; x < order_.size(); ++x) {
+        const NodeId current = order_[x];
+        if (x > 0) parent_node = order_[parent_[x]];
+        for (const auto& neighbor : neighbors_.get_neighbors(current)) {
+            if (neighbor.node == parent_node) continue;
+            order_.push_back(neighbor.node);
+            parent_.push_back(static_cast<int32_t>(x));
+            parent_cost_.push_back(neighbor.cost);
+            prize_.push_back(prizes[neighbor.node]);
+            contains_root |= (neighbor.node == root);
         }
+        children_end_.push_back(static_cast<int32_t>(order_.size()));
+    }
 
-        for (const auto& edge_pair : neighbors_.get_neighbors(current_node)) {
-            NodeId neighbor_node = edge_pair.first;
-            if (final_component_label_[neighbor_node] == kInvalidClusterId) {
-                final_component_label_[neighbor_node] = component_index;
-                dfs_stack2.push_back(neighbor_node);
+    const size_t n = order_.size();
+    payoff_.resize(n);
+    cut_.assign(n, 0);
+    return contains_root;
+}
+
+void StrongPruner::compute_payoffs() {
+    const int32_t n = static_cast<int32_t>(order_.size());
+    // Reverse BFS order: every child is finalised before its parent.
+    for (int32_t x = n - 1; x >= 0; --x) {
+        double payoff = prize_[x];
+        const int32_t end = children_end_[x];
+        for (int32_t c = children_begin(x); c < end; ++c) {
+            const double child_net_payoff = payoff_[c] - parent_cost_[c];
+            // Exactly `<= 0.0` (infinite prizes and costs can produce a NaN payoff).
+            const bool cut = child_net_payoff <= 0.0;
+            cut_[c] = cut;
+            if (!cut) {
+                payoff += child_net_payoff;
             }
         }
+        payoff_[x] = payoff;
     }
 }
 
-void StrongPruner::strong_pruning_dfs(NodeId start_node_index, bool mark_as_deleted,
-                                      std::vector<std::pair<bool, NodeId>>& local_dfs_stack,
-                                      std::vector<NodeId>& local_node_queue) {
-    local_dfs_stack.clear();
-    strong_pruning_parent_[start_node_index] = {kInvalidNodeId, 0.0};
-    local_dfs_stack.push_back({true, start_node_index});
+int32_t StrongPruner::find_best_root() {
+    int32_t best_root = 0;
+    double best_value = payoff_[0];
 
-    while (!local_dfs_stack.empty()) {
-        auto [is_entry_call, current_node] = local_dfs_stack.back();
-        local_dfs_stack.pop_back();
-
-        if (is_entry_call) {
-            local_dfs_stack.push_back({false, current_node});
-            for (const auto& edge_pair : neighbors_.get_neighbors(current_node)) {
-                NodeId neighbor_node = edge_pair.first;
-                double edge_cost = edge_pair.second;
-
-                if (neighbor_node == strong_pruning_parent_[current_node].first) continue;
-                strong_pruning_parent_[neighbor_node] = {current_node, edge_cost};
-                local_dfs_stack.push_back({true, neighbor_node});
-            }
-        } else {
-            strong_pruning_payoff_[current_node] = input_->graph.prizes[current_node];
-
-            for (const auto& edge_pair : neighbors_.get_neighbors(current_node)) {
-                NodeId neighbor_node = edge_pair.first;
-                double edge_cost = edge_pair.second;
-
-                if (strong_pruning_parent_[neighbor_node].first != current_node) continue;
-
-                double child_net_payoff = strong_pruning_payoff_[neighbor_node] - edge_cost;
-
-                if (child_net_payoff <= 0.0) {
-                    if (mark_as_deleted) {
-                        mark_nodes_as_deleted(neighbor_node, current_node, local_node_queue);
-                    }
-                } else {
-                    strong_pruning_payoff_[current_node] += child_net_payoff;
-                }
-            }
-        }
-    }
-}
-
-NodeId StrongPruner::find_best_component_root(ClusterId component_index,
-                                              std::vector<std::pair<bool, NodeId>>& local_dfs_stack,
-                                              std::vector<NodeId>& local_dfs_stack2) {
-    const auto& component_nodes = final_components_[component_index];
-    NodeId initial_root = component_nodes[0];
-
-    for (NodeId node : component_nodes) {
-        strong_pruning_parent_[node] = {kInvalidNodeId, 0.0};
-        strong_pruning_payoff_[node] = -1.0;
-    }
-    
-    std::vector<NodeId> dummy_node_queue;
-    strong_pruning_dfs(initial_root, false, local_dfs_stack, dummy_node_queue);
-
-    NodeId current_best_root = initial_root;
-    double current_best_value = strong_pruning_payoff_[initial_root];
-
-    local_dfs_stack2.clear();
-
-    for (const auto& edge_pair : neighbors_.get_neighbors(initial_root)) {
-        NodeId neighbor_node = edge_pair.first;
-        if (final_component_label_[neighbor_node] == component_index) {
-            local_dfs_stack2.push_back(neighbor_node);
-        }
+    // Pre-order walk with an explicit stack (same visiting order as the original algorithm):
+    // each payoff is extended with the value of the tree on the parent's side.
+    stack_.clear();
+    for (int32_t c = children_begin(0); c < children_end_[0]; ++c) {
+        stack_.push_back(c);
     }
 
-    while (!local_dfs_stack2.empty()) {
-        NodeId current_node = local_dfs_stack2.back();
-        local_dfs_stack2.pop_back();
+    while (!stack_.empty()) {
+        const int32_t x = stack_.back();
+        stack_.pop_back();
 
-        NodeId parent_node = strong_pruning_parent_[current_node].first;
-        double parent_edge_cost = strong_pruning_parent_[current_node].second;
-
-        double parent_val_without_current = strong_pruning_payoff_[parent_node];
-        double current_node_net_payoff = strong_pruning_payoff_[current_node] - parent_edge_cost;
-
+        const double parent_edge_cost = parent_cost_[x];
+        double parent_val_without_current = payoff_[parent_[x]];
+        const double current_node_net_payoff = payoff_[x] - parent_edge_cost;
         if (current_node_net_payoff > 0.0) {
             parent_val_without_current -= current_node_net_payoff;
         }
-
         if (parent_val_without_current > parent_edge_cost) {
-            double contribution_from_parent_side = parent_val_without_current - parent_edge_cost;
-            strong_pruning_payoff_[current_node] += contribution_from_parent_side;
+            payoff_[x] += parent_val_without_current - parent_edge_cost;
+        }
+        if (payoff_[x] > best_value) {
+            best_root = x;
+            best_value = payoff_[x];
         }
 
-        if (strong_pruning_payoff_[current_node] > current_best_value) {
-            current_best_root = current_node;
-            current_best_value = strong_pruning_payoff_[current_node];
-        }
-
-        for (const auto& edge_pair : neighbors_.get_neighbors(current_node)) {
-            NodeId neighbor_node = edge_pair.first;
-            if (neighbor_node != parent_node && final_component_label_[neighbor_node] == component_index) {
-                local_dfs_stack2.push_back(neighbor_node);
-            }
+        for (int32_t c = children_begin(x); c < children_end_[x]; ++c) {
+            stack_.push_back(c);
         }
     }
-
-    return current_best_root;
+    return best_root;
 }
 
-void StrongPruner::mark_nodes_as_deleted(NodeId start_node_index, NodeId parent_node_index,
-                                         std::vector<NodeId>& local_node_queue) {
-    local_node_queue.clear();
-
-    if (!node_deleted_[start_node_index]) {
-        node_deleted_[start_node_index] = 1;
-        local_node_queue.push_back(start_node_index);
-    } else {
-        return;
-    }
-
-    size_t current_idx = 0;
-    while(current_idx < local_node_queue.size()) {
-        NodeId current_node = local_node_queue[current_idx++];
-
-        for(const auto& edge_pair : neighbors_.get_neighbors(current_node)) {
-            NodeId neighbor_node = edge_pair.first;
-
-            if (neighbor_node == parent_node_index) continue;
-
-            if (!node_deleted_[neighbor_node]) {
-                node_deleted_[neighbor_node] = 1;
-                local_node_queue.push_back(neighbor_node);
-            }
-        }
-        parent_node_index = kInvalidNodeId;
+void StrongPruner::delete_cut_subtrees() {
+    // BFS order: a parent is decided before its children. cut_ is reused as "deleted".
+    const int32_t n = static_cast<int32_t>(order_.size());
+    for (int32_t x = 1; x < n; ++x) {
+        cut_[x] |= cut_[parent_[x]];
+        if (cut_[x]) node_deleted_[order_[x]] = 1;
     }
 }
 

@@ -70,6 +70,46 @@
     *   `CSRGraph::get_neighbors` no longer forms `&vec[size()]` (UB, aborted with `_GLIBCXX_ASSERTIONS`); attribute placement fixed for Clang.
 
 
+## **Performance work (memory-latency bound core)**
+
+Profiling (rdtsc, gprof) on a 400x400 grid (160k nodes, 320k edges) showed that the core loop is
+bound by the latency of *dependent* random memory accesses (~100 ns each on the test VM once the
+working set exceeds a few MB): `ph_delete_min` walks ~9 children per call through a linked list,
+and every edge event touches cluster, edge and heap records scattered over ~60 MB.
+
+Constraint: outputs must stay **bit-identical**, including tie-breaking (several tests, e.g.
+`Medium1TestRootedGWPruning`, pin results that depend on how ties and the floating-point lazy
+offsets of the pairing heap are resolved). Replacing the pairing heap was therefore ruled out;
+every change below keeps the exact sequence of heap operations. This was verified by a
+fingerprint of all pruner outputs over ~3000 random instances (integer and real valued,
+rooted/unrooted, self-loops, multi-edges) plus grids, in release and under ASan/UBSan.
+
+*   **Layout:** an edge part is one 32-byte pairing-heap node (the two parts of an edge share a
+    cache line); per-edge data (cost, endpoints, next event values) is one 32-byte `EdgeRec`;
+    cluster fields used by every event are packed in a 32-byte `ClusterHot` (activity is encoded
+    in the `skip_up` field), merge-only fields in a 32-byte `ClusterCold`. A merge now touches one
+    line per merged cluster instead of ~5.
+*   **Memory-level parallelism:** data needed by an edge event (edge record, endpoint clusters,
+    heap neighbours of the other part, heap root of the other cluster) is prefetched as soon as
+    its address is known, so these misses overlap with the pointer chasing of `ph_delete_min`.
+    A speculative "shadow" walker follows, interleaved with the current event, the
+    cluster -> root -> children chain of the cluster predicted to hold the next event.
+*   **Huge pages:** large arrays use `HugePageAllocator` (2 MiB-aligned, `MADV_HUGEPAGE` on
+    Linux), which cuts TLB misses; it also skips zero-filling arrays that are fully overwritten.
+*   **4-ary heap:** storage shifted so that the 4 children of a node share one cache line.
+*   `ph_delete_min` fuses the first pairing pass with the traversal of the children list.
+*   `mark_nodes_as_good` no longer allocates an O(#clusters) visited array per call (the merge
+    history is a forest). `CoreAlgorithmResult::final_cluster_state` (32 MB of `Cluster` copies
+    for the benchmark) is replaced by `cluster_merged_into`, the only field GW pruning used.
+*   **Pruners:** shared filtering and an interleaved CSR adjacency (`AdjacencyGraph`); the strong
+    pruner works on flat arrays in BFS order (no per-component vectors or allocations, children
+    contiguous so payoff sums keep the adjacency order). OpenMP is no longer used or linked.
+*   Tried and dropped (no measurable gain): several shadow walkers on the top of the queue,
+    storing edges sorted by endpoint.
+
+Measured speed-up (same machine, A/B interleaved, noisy VM): core x1.6-1.8 on the 160k-node grid;
+Python end-to-end x1.7-1.9 on a 1M-node / 2M-edge grid (e.g. 16.5 s -> 8.8 s, no pruning).
+
 ## **Remaining Improvements**
 
 **I. Performance & Latency**
@@ -77,10 +117,10 @@
 1.  **Data Structures:**
     *   **Priority Queues (done):** `PriorityQueue` is now an indexed 4-ary heap (position array for O(log N) update/delete, linear-time `build_heap` at initialisation).
     *   **Pairing Heap (`PairingHeap`)**: Known for good *amortized* performance, especially with decrease-key. However, `delete_min` can have higher worst-case cost due to the multi-pass merge. For specific usage patterns, a simpler binary heap or d-ary heap might offer more consistent performance, *if* decrease-key isn't the bottleneck. Replacing it would require careful reimplementation to match the offset logic.
-    *   **Profiling Needed:** The actual bottleneck (core algorithm loop vs. pruning, heap vs. queue vs. traversals) should be determined through profiling on representative datasets before optimizing data structures.
+    *   **Profiling (done):** see "Performance work" above. The remaining cost is dominated by `ph_delete_min` (~40%) and edge events (~30%), both latency bound. Going further requires a different heap, i.e. accepting different (still valid) tie-breaking.
 
 2.  **Memory Allocation & Locality:**
-    *   **Pairing heap nodes (done):** the pairing heap is inlined in `PCSTCoreAlgorithm` (`ph_*` methods) and its nodes live in a single `std::vector<PairingHeapNode>` indexed by edge part, with no per-node allocation.
+    *   **Pairing heap nodes (done):** the pairing heap is inlined in `PCSTCoreAlgorithm` (`ph_*` methods) and its nodes are the 32-byte `EdgePartNode` records indexed by edge part, with no per-node allocation.
     *   **`std::vector` Reallocations:** Vectors like `clusters_`, `edge_parts_`, `inactive_merge_events_`, etc., can reallocate. While `reserve` is used in `initialize`, accurately predicting the final size (especially for `clusters_` which grows during merges) is hard. Over-reserving wastes memory, under-reserving causes copies. Custom allocators or alternative containers (like `std::deque` if locality isn't paramount but reallocations are costly) could be considered, but likely offer minor gains compared to node allocation.
 
 3.  **Algorithm Internals:**
@@ -93,7 +133,7 @@
 **II. Memory Usage**
 
 1.  **Data Structure Overheads:**
-    *   Cluster state is stored as a structure of arrays in `PCSTCoreAlgorithm`; the `Cluster` struct is only materialised in `CoreAlgorithmResult::final_cluster_state` (used by the GW pruner).
+    *   Cluster state is stored as two arrays of 32-byte records (`ClusterHot`, `ClusterCold`) plus the merge tree; only `cluster_merged_into` is exported (used by the GW pruner).
 
 2.  **Potential Reductions:**
     *   **Heap Node Pooling:** As mentioned in performance, pool allocators also reduce memory fragmentation and potentially overall usage.
@@ -104,7 +144,7 @@
 
 1.  **Current State (Good):** The refactoring significantly improved design by separating Core, Pruners, Data Structures, Logging, and Interfaces. Modularity is much better.
 2.  **Potential Refinements:**
-    *   **Interface Header Coupling:** `pcst_interfaces.h` currently needs `#include "pcst_fast/pcst_core_internals.h"` because `CoreAlgorithmResult` contains `std::vector<Cluster>`. This exposes `Cluster` (and potentially other internals) more widely. A possible refinement (at the cost of complexity) would be to define an opaque `ClusterStateHandle` in the interface and have `CoreAlgorithmResult` return a container of handles, with the concrete `Cluster` objects managed internally by the Core/Pruner.
+    *   **Interface Header Coupling (done):** `pcst_interfaces.h` no longer includes `pcst_core_internals.h`; `CoreAlgorithmResult` only exposes `cluster_merged_into`.
     *   **Pruner State Management:** Each pruner now manages its state. This is good, but ensure proper cleanup and minimal state duplication.
     *   **`pruning_utils.cc`:** Ensure this only contains genuinely shared utilities. Functions used by only one pruner should live in that pruner's `.cc` file.
 3.  **GW Pruner Coupling & Testability:**

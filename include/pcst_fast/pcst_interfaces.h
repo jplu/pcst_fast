@@ -3,7 +3,6 @@
 #include "pcst_fast/pcst_types.h"
 #include "pcst_fast/statistics.h"
 #include "pcst_fast/logger.h"
-#include "pcst_fast/pcst_core_internals.h"
 
 #include <vector>
 #include <utility>
@@ -32,7 +31,9 @@ struct CoreAlgorithmResult {
     std::vector<uint8_t> initial_node_filter;
     std::vector<EventId> edge_inactive_merge_event_ids;
     std::vector<InactiveMergeEvent> inactive_merge_events;
-    std::vector<Cluster> final_cluster_state;
+    // Parent of each cluster in the merge tree (kInvalidClusterId for top-level clusters).
+    // Clusters [0, num_nodes) are the singleton node clusters. Used by GW pruning.
+    std::vector<ClusterId> cluster_merged_into;
     Statistics statistics;
 };
 

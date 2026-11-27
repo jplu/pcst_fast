@@ -7,9 +7,6 @@
 #include <cstdint>
 
 namespace cluster_approx {
-
-struct Cluster;
-
 namespace pruning {
 
 class GWPruner final : public IPruner {
@@ -17,13 +14,10 @@ class GWPruner final : public IPruner {
     [[nodiscard]] PruningResult prune(const PruningInput& input) override;
 
   private:
-    const PruningInput* input_ = nullptr;
-    size_t num_nodes_ = 0;
-    Logger* logger_ = nullptr;
-
+    const std::vector<ClusterId>* merged_into_ = nullptr;
+    std::vector<uint8_t> cluster_necessary_;
     std::vector<uint8_t> node_deleted_;
-    std::vector<Cluster>* clusters_ptr_ = nullptr;
-    CSRGraph neighbors_;
+    AdjacencyGraph neighbors_;
     std::vector<NodeId> node_queue_;
 
     void mark_clusters_as_necessary_from_node(NodeId start_node_index);

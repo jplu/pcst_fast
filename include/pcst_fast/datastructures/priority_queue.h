@@ -7,9 +7,16 @@
 #include <algorithm>
 #include <cstdint>
 #include "pcst_fast/pcst_types.h"
+#include "pcst_fast/datastructures/huge_page_allocator.h"
 
 namespace cluster_approx {
 
+// Indexed 4-ary min-heap with O(log N) update/delete by index.
+//
+// Layout: elements are 16 bytes and the storage is shifted by kPad slots on a 64-byte aligned
+// buffer, so that the 4 children of any node (4i+1 .. 4i+4) sit on exactly one cache line.
+// On equal values the element found first wins (sift loops use strict comparisons), which
+// makes the order of equal elements a deterministic function of the operation sequence.
 template <typename ValueType, typename IndexType>
 class PriorityQueue {
 public:
@@ -21,44 +28,75 @@ public:
     PriorityQueue() = default;
 
     void reserve(size_t max_elements, size_t max_index) {
-        heap_.reserve(max_elements);
+        storage_.resize(max_elements + kPad);
+        heap_ = storage_.data() + kPad;
+        size_ = 0;
         pos_.assign(max_index, -1);
     }
 
     [[nodiscard]] FORCE_INLINE bool is_empty() const noexcept {
-        return heap_.empty();
+        return size_ == 0;
+    }
+
+    [[nodiscard]] FORCE_INLINE size_t size() const noexcept {
+        return static_cast<size_t>(size_);
+    }
+
+    // Precondition: !is_empty().
+    [[nodiscard]] FORCE_INLINE ValueType min_value() const noexcept {
+        assert(size_ > 0);
+        return heap_[0].value;
+    }
+
+    // Precondition: !is_empty().
+    [[nodiscard]] FORCE_INLINE IndexType min_index() const noexcept {
+        assert(size_ > 0);
+        return heap_[0].index;
+    }
+
+    // Index of the second smallest element (the smallest child of the root), or -1 if size < 2.
+    // Used only as a prediction of the next minimum, ties are irrelevant.
+    [[nodiscard]] FORCE_INLINE IndexType second_min_index() const noexcept {
+        const int32_t n = size_;
+        if (n < 2) return static_cast<IndexType>(-1);
+        int32_t best = 1;
+        const int32_t limit = std::min<int32_t>(5, n);
+        for (int32_t c = 2; c < limit; ++c) {
+            if (heap_[c].value < heap_[best].value) best = c;
+        }
+        return heap_[best].index;
     }
 
     [[nodiscard]] FORCE_INLINE std::optional<std::pair<ValueType, IndexType>> get_min() const {
-        if (heap_.empty()) return std::nullopt;
-        return std::make_pair(heap_.front().value, heap_.front().index);
+        if (size_ == 0) return std::nullopt;
+        return std::make_pair(heap_[0].value, heap_[0].index);
     }
 
     FORCE_INLINE std::optional<std::pair<ValueType, IndexType>> delete_min() {
-        if (heap_.empty()) return std::nullopt;
+        if (size_ == 0) return std::nullopt;
 
-        Element min_elem = heap_.front();
+        const Element min_elem = heap_[0];
         pos_[min_elem.index] = -1;
 
-        if (heap_.size() > 1) {
-            heap_[0] = heap_.back();
-            heap_.pop_back();
+        if (size_ > 1) {
+            heap_[0] = heap_[--size_];
             pos_[heap_[0].index] = 0;
             sift_down(0);
         } else {
-            heap_.pop_back();
+            --size_;
         }
         return std::make_pair(min_elem.value, min_elem.index);
     }
 
+    // Appends without restoring the heap property; call build_heap() afterwards.
     FORCE_INLINE void push_back_fast(ValueType value, IndexType index) {
-        size_t idx = static_cast<size_t>(index);
-        pos_[idx] = static_cast<int32_t>(heap_.size());
-        heap_.push_back({value, index});
+        ensure_capacity(index);
+        pos_[static_cast<size_t>(index)] = size_;
+        heap_[size_++] = {value, index};
     }
 
     FORCE_INLINE void build_heap() {
-        int32_t n = static_cast<int32_t>(heap_.size());
+        const int32_t n = size_;
         if (n <= 1) return;
         for (int32_t i = (n - 2) / 4; i >= 0; --i) {
             sift_down(i);
@@ -66,23 +104,21 @@ public:
     }
 
     FORCE_INLINE void insert_or_update(ValueType value, IndexType index) {
-        size_t idx = static_cast<size_t>(index);
-        assert(idx < pos_.size());
-        int32_t p = pos_[idx];
+        ensure_capacity(index);
+        const size_t idx = static_cast<size_t>(index);
+        const int32_t p = pos_[idx];
 
         if (p == -1) {
-            p = static_cast<int32_t>(heap_.size());
-            heap_.push_back({value, index});
-            pos_[idx] = p;
+            const int32_t q = size_++;
+            heap_[q] = {value, index};
+            pos_[idx] = q;
+            sift_up(q);
+        } else if (value < heap_[p].value) {
+            heap_[p].value = value;
             sift_up(p);
-        } else {
-            if (value < heap_[p].value) {
-                heap_[p].value = value;
-                sift_up(p);
-            } else if (value > heap_[p].value) {
-                heap_[p].value = value;
-                sift_down(p);
-            }
+        } else if (value > heap_[p].value) {
+            heap_[p].value = value;
+            sift_down(p);
         }
     }
 
@@ -95,20 +131,17 @@ public:
     }
 
     FORCE_INLINE void delete_element(IndexType index) {
-        size_t idx = static_cast<size_t>(index);
-        assert(idx < pos_.size());
-        int32_t p = pos_[idx];
+        const size_t idx = static_cast<size_t>(index);
+        if (idx >= pos_.size()) return;
+        const int32_t p = pos_[idx];
         if (p == -1) return;
 
-        int32_t last_idx = static_cast<int32_t>(heap_.size()) - 1;
-        if (p == last_idx) {
-            pos_[idx] = -1;
-            heap_.pop_back();
-        } else {
-            heap_[p] = heap_.back();
-            heap_.pop_back();
+        const int32_t last_idx = size_ - 1;
+        pos_[idx] = -1;
+        --size_;
+        if (p != last_idx) {
+            heap_[p] = heap_[last_idx];
             pos_[heap_[p].index] = p;
-            pos_[idx] = -1;
 
             if (p > 0 && heap_[p].value < heap_[(p - 1) / 4].value) {
                 sift_up(p);
@@ -119,14 +152,41 @@ public:
     }
 
 private:
-    std::vector<Element> heap_;
-    std::vector<int32_t> pos_;
+    static constexpr int32_t kPad = 3;  // children groups 4i+1..4i+4 start on 4-element boundaries
+    static_assert(sizeof(Element) == 16 || sizeof(ValueType) != 8,
+                  "4 children per 64-byte cache line expected");
+
+    LargeVector<Element> storage_;
+    Element* heap_ = nullptr;
+    int32_t size_ = 0;
+    LargeVector<int32_t> pos_;
+
+    // Grows the storage when reserve() was not called with large enough bounds (cold path).
+    FORCE_INLINE void ensure_capacity(IndexType index) {
+        if (static_cast<size_t>(size_) + kPad >= storage_.size() ||
+                static_cast<size_t>(index) >= pos_.size()) [[unlikely]] {
+            grow(static_cast<size_t>(index));
+        }
+    }
+
+    void grow(size_t index) {
+        const size_t new_size = std::max<size_t>(16, 2 * (static_cast<size_t>(size_) + kPad));
+        if (static_cast<size_t>(size_) + kPad >= storage_.size()) {
+            LargeVector<Element> bigger(new_size);
+            std::copy(heap_, heap_ + size_, bigger.data() + kPad);
+            storage_.swap(bigger);
+            heap_ = storage_.data() + kPad;
+        }
+        if (index >= pos_.size()) {
+            pos_.resize(std::max(index + 1, 2 * pos_.size()), -1);
+        }
+    }
 
     FORCE_INLINE void sift_up(int32_t i) {
         if (i == 0) return;
-        Element val = heap_[i];
+        const Element val = heap_[i];
         while (i > 0) {
-            int32_t p = (i - 1) / 4;
+            const int32_t p = (i - 1) / 4;
             if (val.value < heap_[p].value) {
                 heap_[i] = heap_[p];
                 pos_[heap_[i].index] = i;
@@ -140,18 +200,18 @@ private:
     }
 
     FORCE_INLINE void sift_down(int32_t i) {
-        int32_t n = static_cast<int32_t>(heap_.size());
+        const int32_t n = size_;
         if (n <= 1) return;
-        Element val = heap_[i];
+        const Element val = heap_[i];
 
         while (true) {
-            int32_t first_child = 4 * i + 1;
+            const int32_t first_child = 4 * i + 1;
             if (first_child >= n) break;
 
             int32_t min_child = first_child;
             ValueType min_val = heap_[first_child].value;
 
-            int32_t limit = std::min(first_child + 4, n);
+            const int32_t limit = std::min(first_child + 4, n);
             for (int32_t child = first_child + 1; child < limit; ++child) {
                 if (heap_[child].value < min_val) {
                     min_val = heap_[child].value;

@@ -11,6 +11,19 @@
 #define FORCE_INLINE inline
 #endif
 
+// Software prefetch hints (no-ops where unsupported). PCST_PREFETCH_W announces a write.
+#if defined(__GNUC__) || defined(__clang__)
+#define PCST_PREFETCH(addr) __builtin_prefetch((addr), 0)
+#define PCST_PREFETCH_W(addr) __builtin_prefetch((addr), 1)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#define PCST_PREFETCH(addr) _mm_prefetch(reinterpret_cast<const char*>(addr), _MM_HINT_T0)
+#define PCST_PREFETCH_W(addr) _mm_prefetch(reinterpret_cast<const char*>(addr), _MM_HINT_T0)
+#else
+#define PCST_PREFETCH(addr) ((void)(addr))
+#define PCST_PREFETCH_W(addr) ((void)(addr))
+#endif
+
 namespace cluster_approx {
 
 using NodeId = int32_t;

@@ -161,12 +161,9 @@ if sys.platform == "win32":
         "/std:c++latest",
         "/bigobj",
         "/utf-8",
-        "/openmp",
     ]
     extra_link_args = []
 elif sys.platform == "darwin":
-    # Apple Clang does not support -fopenmp; the code builds without OpenMP
-    # (the strong pruner then processes components sequentially).
     extra_compile_args.extend([
         "-std=c++23",
         "-mmacosx-version-min=10.15",
@@ -178,10 +175,8 @@ elif sys.platform == "darwin":
 else:
     extra_compile_args.extend([
         "-std=c++23",
-        "-fopenmp",
     ])
     extra_link_args.extend([
-         "-fopenmp",
          "-pthread",
     ])
 

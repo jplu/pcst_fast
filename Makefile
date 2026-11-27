@@ -1,12 +1,12 @@
 # Makefile for pcst_fast C++ library and Python bindings
 
 CXX = g++
-CXXFLAGS_BASE = -std=c++23 -O3 -Wall -Wextra -pedantic -fPIC -fopenmp
+CXXFLAGS_BASE = -std=c++23 -O3 -Wall -Wextra -pedantic -fPIC
 # No -ffast-math: it breaks the infinity handling of the core algorithm (see setup.py).
 CXXFLAGS_RELEASE = $(CXXFLAGS_BASE) -DNDEBUG -march=native -fomit-frame-pointer -flto
 CXXFLAGS_DEBUG = $(CXXFLAGS_BASE) -g
-LDFLAGS = -fopenmp
-LDFLAGS_RELEASE = -fopenmp -O3 -flto
+LDFLAGS =
+LDFLAGS_RELEASE = -O3 -flto
 LDLIBS = -pthread
 
 SRCDIR = src

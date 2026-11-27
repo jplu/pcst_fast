@@ -4,53 +4,50 @@
 #include "pcst_fast/pcst_types.h"
 
 #include <vector>
-#include <utility>
+#include <span>
 #include <cstdint>
 
 namespace cluster_approx {
 namespace pruning {
 
-struct CSRGraph {
-    std::vector<uint32_t> row_ptr;
-    std::vector<NodeId> col_indices;
-    std::vector<double> edge_costs;
-
-    struct NeighborsRange {
-        struct Iterator {
-            const NodeId* col_ptr;
-            const double* cost_ptr;
-
-            bool operator!=(const Iterator& other) const noexcept { return col_ptr != other.col_ptr; }
-            void operator++() noexcept { ++col_ptr; ++cost_ptr; }
-            std::pair<NodeId, double> operator*() const noexcept { return {*col_ptr, *cost_ptr}; }
-        };
-
-        Iterator begin_it;
-        Iterator end_it;
-
-        Iterator begin() const noexcept { return begin_it; }
-        Iterator end() const noexcept { return end_it; }
+// Compressed adjacency lists of an undirected edge subset. Each node's neighbours are listed
+// in the order of the edge subset (pruning results depend on this order through floating-point
+// sums and tie-breaking, so it must stay deterministic). Neighbour ids and edge costs are
+// interleaved so that a traversal reads a single stream.
+struct AdjacencyGraph {
+    struct Neighbor {
+        NodeId node;
+        double cost;
     };
 
-    [[nodiscard]] NeighborsRange get_neighbors(NodeId node) const noexcept {
-        uint32_t start = row_ptr[node];
-        uint32_t end = row_ptr[node + 1];
-        return NeighborsRange{
-            // data() + offset: &vec[size()] would be an out-of-bounds access (UB).
-            .begin_it = {col_indices.data() + start, edge_costs.data() + start},
-            .end_it = {col_indices.data() + end, edge_costs.data() + end}
-        };
+    std::vector<uint32_t> row_ptr;
+    std::vector<Neighbor> neighbors;
+
+    [[nodiscard]] FORCE_INLINE std::span<const Neighbor> get_neighbors(NodeId node) const noexcept {
+        const uint32_t start = row_ptr[node];
+        const uint32_t end = row_ptr[node + 1];
+        // data() + offset: &vec[size()] would be an out-of-bounds access (UB).
+        return {neighbors.data() + start, end - start};
+    }
+
+    [[nodiscard]] FORCE_INLINE bool has_neighbors(NodeId node) const noexcept {
+        return row_ptr[node] != row_ptr[node + 1];
     }
 };
+
+// Edges of `core_result.phase1_edges` whose two endpoints passed the initial node filter.
+[[nodiscard]] std::vector<EdgeId> filter_phase1_edges(const GraphData& graph,
+                                                      const CoreAlgorithmResult& core_result);
 
 [[nodiscard]] std::vector<NodeId> build_final_node_set(
     size_t num_nodes,
     const std::vector<uint8_t>& node_deleted_filter,
     const std::vector<uint8_t>& initial_node_filter);
 
-[[nodiscard]] CSRGraph build_adjacency_list_csr(
-    const std::vector<EdgeId>& edges,
-    const GraphData& graph);
+// Rebuilds `out` in place (its buffers are reused across calls).
+void build_adjacency_graph(const std::vector<EdgeId>& edges,
+                           const GraphData& graph,
+                           AdjacencyGraph& out);
 
 }
 }
