@@ -8,6 +8,7 @@
 #include <cassert>
 #include <format>
 #include <bit>
+#include <type_traits>
 
 namespace cluster_approx {
 
@@ -114,12 +115,52 @@ FORCE_INLINE void PCSTCoreAlgorithm::schedule(EdgePartId part, double time, cons
     uint32_t& state = part_state(part);
     state = (state + EdgeRec::kVersionUnit) | EdgeRec::kInHeap;
     edges_[part >> 1].base_pauses[part & 1] = sums.pauses;
-    base_pause_[part] = sums.pause;
+    if (sums.pauses != 0) base_pause_[part] = sums.pause;
     const EventEntry entry{time, part, state / EdgeRec::kVersionUnit};
-    if (is_active(sums.top)) {
+    if (sums.top_state == ClusterHot::kTopActive) {
         events_.push(entry);
     } else {
         park(sums.top, entry);
+    }
+}
+
+// Prefetch pipeline over the next events, in pop order (MonotoneRadixQueue::upcoming), called
+// after every pop: each event is seen at distances 15, 7, 3 and 1, and each stage uses what the
+// previous one fetched: the edge record, then the clusters of its endpoints, then their parents,
+// then their grandparents (the first steps of the event's path walks, see get_sums). Prefetching
+// only: nothing is written, and a wrong guess (a later push coming first) only costs bandwidth.
+FORCE_INLINE void PCSTCoreAlgorithm::prefetch_upcoming() {
+    if (const EventEntry* next = events_.upcoming(15)) {
+        PCST_PREFETCH(&edges_[next->id >> 1]);
+    }
+    if (const EventEntry* next = events_.upcoming(7)) {
+        const EdgeRec& edge = edges_[next->id >> 1];
+        for (const NodeId node : edge.endpoint) {
+            PCST_PREFETCH(&up_[node]);
+            PCST_PREFETCH(&clusters_[node]);
+        }
+    }
+    if (const EventEntry* next = events_.upcoming(3)) {
+        const EdgeRec& edge = edges_[next->id >> 1];
+        for (const NodeId node : edge.endpoint) {
+            const ClusterId parent = up_[node];
+            if (parent >= 0) {
+                PCST_PREFETCH(&up_[parent]);
+                PCST_PREFETCH(&clusters_[parent]);
+            }
+        }
+    }
+    if (const EventEntry* next = events_.upcoming(1)) {
+        const EdgeRec& edge = edges_[next->id >> 1];
+        for (const NodeId node : edge.endpoint) {
+            const ClusterId parent = up_[node];
+            if (parent < 0) continue;
+            const ClusterId grandparent = up_[parent];
+            if (grandparent >= 0) {
+                PCST_PREFETCH(&up_[grandparent]);
+                PCST_PREFETCH(&clusters_[grandparent]);
+            }
+        }
     }
 }
 
@@ -129,19 +170,28 @@ void PCSTCoreAlgorithm::initialize() {
     stats_ = Statistics();
     phase1_result_edges_.clear();
     phase1_edge_data_.clear();
+    {
+        // Every merge reduces the number of clusters by one.
+        const size_t max_merges = graph_.prizes.size() > 0 ? graph_.prizes.size() - 1 : 0;
+        phase1_result_edges_.reserve(max_merges);
+        phase1_edge_data_.reserve(max_merges);
+    }
     inactive_merge_events_.clear();
     events_.clear();
     parked_.clear();
-    node_in_root_cluster_.assign(graph_.prizes.size(), 0);
+    parked_.reserve(2 * graph_.edges.size() + 1024);
+    if (graph_.root != kInvalidNodeId) node_in_root_cluster_.assign(graph_.prizes.size(), 0);
 
     const size_t num_nodes = graph_.prizes.size();
     const size_t num_edges = graph_.edges.size();
     const size_t max_clusters = num_nodes + (num_nodes > 0 ? num_nodes - 1 : 0);
     const NodeId root = graph_.root;
 
-    clusters_.assign(max_clusters, ClusterHot{0.0, 0.0, 0.0, ClusterHot::kTopInactive, 0});
-    cluster_cold_.assign(max_clusters, ClusterCold{0.0, 0.0, -1.0, kInvalidClusterId, -1});
-    cluster_contains_root_.assign(max_clusters, 0);
+    // Only the node clusters are initialised here; merged clusters are initialised when created.
+    clusters_.resize(max_clusters);
+    up_.resize(max_clusters);
+    cluster_cold_.resize(max_clusters);
+    root_cluster_ = (root != kInvalidNodeId) ? root : kInvalidClusterId;
     cluster_child_cluster_1_.resize(max_clusters);
     cluster_child_cluster_2_.resize(max_clusters);
     num_created_clusters_ = static_cast<int32_t>(num_nodes);
@@ -151,15 +201,13 @@ void PCSTCoreAlgorithm::initialize() {
     inactive_merge_events_.reserve(num_nodes);
 
     deactivations_.clear();
-    base_pause_.assign(2 * num_edges, 0.0);
+    base_pause_.resize(2 * num_edges);
 
     for (NodeId i = 0; i < static_cast<NodeId>(num_nodes); ++i) {
         const bool active = (i != root);
-        ClusterHot& cluster = clusters_[i];
-        cluster.skip_up = active ? ClusterHot::kTopActive : ClusterHot::kTopInactive;
-        cluster_cold_[i].active_end_time = active ? -1.0 : 0.0;
-        cluster_cold_[i].prize_sum = graph_.prizes[i];
-        cluster_contains_root_[i] = !active;
+        clusters_[i] = ClusterHot{0.0, 0.0, 0.0, 0, 0};
+        up_[i] = active ? ClusterHot::kTopActive : ClusterHot::kTopRoot;
+        cluster_cold_[i] = ClusterCold{graph_.prizes[i], 0.0, active ? -1.0 : 0.0, kInvalidClusterId, -1};
 
         if (active) {
             num_active_clusters_++;
@@ -201,6 +249,7 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
     initialize();
 
     constexpr double kInf = std::numeric_limits<double>::infinity();
+    const bool has_root = graph_.root != kInvalidNodeId;
 
     while (num_active_clusters_ > target_num_active_clusters_) {
         const double edge_event_time = events_.empty() ? kInf : events_.min_key();
@@ -215,39 +264,29 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
         // processed first. A tolerance here would favour merges and could move time backwards.
         if (edge_event_time < cluster_event_time) {
             EventEntry entry = events_.pop();
+            prefetch_upcoming();
 
             if (!is_current(entry)) {
                 continue;  // superseded by a newer event of the part, or the part was deleted
             }
             const NodeId endpoint = edges_[entry.id >> 1].endpoint[entry.id & 1];
-            if (node_in_root_cluster_[endpoint]) {
+            if (has_root && node_in_root_cluster_[endpoint]) {
                 continue;  // the root cluster never grows again: this event can never fire
             }
             current_time_ = edge_event_time;
 
-            // Prefetch pipeline over the next entries of the queue (known in advance, see
-            // for_each_upcoming): their edge records now, and after this entry's path walk (by
-            // which time the records have arrived) the clusters of the next endpoints. Deeper
-            // stages that load data to prefetch further were measured slower (they stall).
-            events_.for_each_upcoming(6, [this](const EventEntry& next) {
-                PCST_PREFETCH(&edges_[next.id >> 1]);
-            });
             const PathSums current = get_sums(entry.id);
-            events_.for_each_upcoming(2, [this](const EventEntry& next) {
-                const EdgeRec& edge = edges_[next.id >> 1];
-                PCST_PREFETCH(&clusters_[edge.endpoint[0]]);
-                PCST_PREFETCH(&clusters_[edge.endpoint[1]]);
-            });
 
-            const bool top_active = is_active(current.top);
-            if (!top_active && cluster_contains_root_[current.top]) {
+            const bool top_active = current.top_state == ClusterHot::kTopActive;
+            if (current.top_state == ClusterHot::kTopRoot) {
                 node_in_root_cluster_[endpoint] = 1;  // skip this node's next events early
                 continue;
             }
             uint32_t& base_pauses = edges_[entry.id >> 1].base_pauses[entry.id & 1];
             if (current.pauses != base_pauses) {
                 // Clusters on the part's path paused since the entry was created: delay it.
-                entry.key = std::max(entry.key + (current.pause - base_pause_[entry.id]), edge_event_time);
+                const double base_pause = base_pauses != 0 ? base_pause_[entry.id] : 0.0;
+                entry.key = std::max(entry.key + (current.pause - base_pause), edge_event_time);
                 base_pause_[entry.id] = current.pause;
                 base_pauses = current.pauses;
                 if (top_active) events_.push(entry);
@@ -275,13 +314,7 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
 
     node_good_.assign(graph_.prizes.size(), 0);
     if (graph_.root != kInvalidNodeId) {
-        ClusterId final_root_cluster = kInvalidClusterId;
-        for (ClusterId i = 0; i < num_created_clusters_; ++i) {
-            if (cluster_contains_root_[i] && cluster_cold_[i].merged_into == kInvalidClusterId) {
-                final_root_cluster = i;
-                break;
-            }
-        }
+        const ClusterId final_root_cluster = root_cluster_;
         if (final_root_cluster != kInvalidClusterId) mark_nodes_as_good(final_root_cluster);
         else if (graph_.root >= 0 && static_cast<size_t>(graph_.root) < node_good_.size()) node_good_[graph_.root] = 1;
     } else {
@@ -293,7 +326,9 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
         }
     }
 
-    return build_core_result();
+    CoreAlgorithmResult result = build_core_result();
+    release_working_memory();
+    return result;
 }
 
 void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_part_index, const PathSums& current) {
@@ -334,8 +369,8 @@ void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_par
 
     const double remainder = current_edge_cost - current.total - other.total;
 
-    const bool current_cluster_active = is_active(current.top);
-    const bool other_cluster_active = is_active(other.top);
+    const bool current_cluster_active = current.top_state == ClusterHot::kTopActive;
+    const bool other_cluster_active = other.top_state == ClusterHot::kTopActive;
     // Time at which the edge would next be examined if it is not tight now.
     const double next_event_time = event_time + (current_cluster_active && other_cluster_active ? remainder * 0.5 : remainder);
 
@@ -383,7 +418,7 @@ void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_par
 
 void PCSTCoreAlgorithm::handle_cluster_event(double event_time, ClusterId cluster_index) {
     ClusterHot& cluster = clusters_[cluster_index];
-    cluster.skip_up = ClusterHot::kTopInactive;
+    up_[cluster_index] = ClusterHot::kTopInactive;
     cluster_cold_[cluster_index].active_end_time = event_time;
     cluster.start_or_moat = event_time - cluster.start_or_moat;  // start time -> moat
     num_active_clusters_--;
@@ -397,6 +432,8 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
 
     const bool cluster1_active = is_active(cluster1_idx);
     const bool cluster2_active = is_active(cluster2_idx);
+    const bool cluster1_root = up_[cluster1_idx] == ClusterHot::kTopRoot;
+    const bool cluster2_root = up_[cluster2_idx] == ClusterHot::kTopRoot;
 
     // Pause of an inactive (non-root) cluster that resumes growing through this merge.
     ClusterId paused_cluster = kInvalidClusterId;
@@ -404,7 +441,7 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
 
     if (cluster1_active && cluster2_active) {
         stats_.num_active_active_merge_events++;
-    } else if (!cluster_contains_root_[cluster1_active ? cluster2_idx : cluster1_idx]) {
+    } else if (!(cluster1_active ? cluster2_root : cluster1_root)) {
         // Merges into the root cluster are not inactive-merge events: the root cluster is always
         // part of the solution, so GW pruning must never cut it off (original pcst_fast behaviour).
         stats_.num_active_inactive_merge_events++;
@@ -436,6 +473,7 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
             pause = time_diff;
         }
     }
+    const bool new_contains_root = cluster1_root || cluster2_root;
 
     ClusterHot& cluster1 = clusters_[cluster1_idx];
     if (cluster1_active) {
@@ -453,7 +491,7 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
     for (ClusterId child : {cluster1_idx, cluster2_idx}) {
         ClusterHot& cluster = clusters_[child];
         cluster_cold_[child].merged_into = new_cluster_idx;
-        cluster.skip_up = new_cluster_idx;
+        up_[child] = new_cluster_idx;
         cluster.skip_sum = cluster.start_or_moat;  // the moat (the cluster is inactive now)
         const bool paused = (child == paused_cluster && pause > 0.0);
         cluster.skip_pause = paused ? pause : 0.0;
@@ -465,7 +503,8 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
     ClusterCold& new_cold = cluster_cold_[new_cluster_idx];
     new_cold.prize_sum = cold1.prize_sum + cold2.prize_sum;
     new_cold.subcluster_moat_sum = cold1.subcluster_moat_sum + cold2.subcluster_moat_sum + cluster1.start_or_moat + cluster2.start_or_moat;
-    cluster_contains_root_[new_cluster_idx] = cluster_contains_root_[cluster1_idx] || cluster_contains_root_[cluster2_idx];
+    new_cold.merged_into = kInvalidClusterId;
+    new_cold.parked_head = -1;
 
     cluster_child_cluster_1_[new_cluster_idx] = cluster1_idx;
     cluster_child_cluster_2_[new_cluster_idx] = cluster2_idx;
@@ -478,17 +517,22 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
             i = parked_[i].next;
             if (!is_current(entry)) continue;
             entry.key = std::max(entry.key + pause, event_time);
-            base_pause_[entry.id] += pause;
-            edges_[entry.id >> 1].base_pauses[entry.id & 1] += pause_count;
+            uint32_t& base_pauses = edges_[entry.id >> 1].base_pauses[entry.id & 1];
+            if (pause_count != 0) {
+                double& base_pause = base_pause_[entry.id];
+                base_pause = (base_pauses != 0 ? base_pause : 0.0) + pause;
+                base_pauses += pause_count;
+            }
             events_.push(entry);
         }
         cluster_cold_[paused_cluster].parked_head = -1;
     }
 
     ClusterHot& new_cluster = clusters_[new_cluster_idx];
-    if (!cluster_contains_root_[new_cluster_idx]) {
-        new_cluster.skip_up = ClusterHot::kTopActive;
+    if (!new_contains_root) {
+        up_[new_cluster_idx] = ClusterHot::kTopActive;
         new_cluster.start_or_moat = merge_time;
+        new_cold.active_end_time = -1.0;
         num_active_clusters_++;
 
         double potential_deactivation_time = merge_time + new_cold.prize_sum - new_cold.subcluster_moat_sum;
@@ -498,8 +542,10 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
         deactivations_.push(EventEntry{potential_deactivation_time, new_cluster_idx, 0});
     } else {
         // The root cluster never grows again: parked events of its parts never fire.
-        new_cluster.skip_up = ClusterHot::kTopInactive;
+        up_[new_cluster_idx] = ClusterHot::kTopRoot;
+        new_cluster.start_or_moat = 0.0;
         new_cold.active_end_time = merge_time;
+        root_cluster_ = new_cluster_idx;
     }
 }
 
@@ -511,21 +557,23 @@ FORCE_INLINE PCSTCoreAlgorithm::PathSums PCSTCoreAlgorithm::get_sums(EdgePartId 
     uint32_t pauses = 0;
 
     // Path halving along the skip pointers (each visited cluster skips to its grandparent).
+    ClusterId* const up = up_.data();
+    ClusterId top_state;
     while (true) {
-        ClusterHot& current = clusters[curr];
-        const ClusterId parent = current.skip_up;
+        const ClusterId parent = up[curr];
         if (parent < 0) {
+            top_state = parent;
             break;
         }
-
+        const ClusterId grandparent = up[parent];
+        ClusterHot& current = clusters[curr];
         const ClusterHot& parent_cluster = clusters[parent];
-        const ClusterId grandparent = parent_cluster.skip_up;
 
         if (grandparent >= 0) {
             const double moat = current.skip_sum + parent_cluster.skip_sum;
             const double pause = current.skip_pause + parent_cluster.skip_pause;
             const uint32_t count = current.skip_pauses + parent_cluster.skip_pauses;
-            current.skip_up = grandparent;
+            up[curr] = grandparent;
             current.skip_sum = moat;
             current.skip_pause = pause;
             current.skip_pauses = count;
@@ -539,13 +587,14 @@ FORCE_INLINE PCSTCoreAlgorithm::PathSums PCSTCoreAlgorithm::get_sums(EdgePartId 
             pause_sum += current.skip_pause;
             pauses += current.skip_pauses;
             curr = parent;
+            top_state = grandparent;
             break;
         }
     }
 
     PathSums sums;
     const ClusterHot& top = clusters[curr];
-    if (top.skip_up == ClusterHot::kTopActive) {
+    if (top_state == ClusterHot::kTopActive) {
         sums.finished_moat = total_sum;
         total_sum += current_time_ - top.start_or_moat;
     } else {
@@ -556,7 +605,28 @@ FORCE_INLINE PCSTCoreAlgorithm::PathSums PCSTCoreAlgorithm::get_sums(EdgePartId 
     sums.pause = pause_sum;
     sums.pauses = pauses;
     sums.top = curr;
+    sums.top_state = top_state;
     return sums;
+}
+
+// The working arrays (several hundred MB for millions of edges, much of it in huge pages) are not
+// needed once the result is built. Keeping them while the caller prunes the result made its own
+// allocations slower (fewer free huge pages); initialize() allocates them again for another run.
+void PCSTCoreAlgorithm::release_working_memory() {
+    auto release = [](auto& array) { std::remove_reference_t<decltype(array)>().swap(array); };
+    release(clusters_);
+    release(up_);
+    release(cluster_cold_);
+    release(cluster_child_cluster_1_);
+    release(cluster_child_cluster_2_);
+    release(edges_);
+    release(edge_inactive_merge_event_ids_);
+    release(parked_);
+    release(base_pause_);
+    release(node_in_root_cluster_);
+    release(cluster_queue_);
+    events_.release();
+    deactivations_.release();
 }
 
 void PCSTCoreAlgorithm::mark_nodes_as_good(ClusterId start_cluster_index) {

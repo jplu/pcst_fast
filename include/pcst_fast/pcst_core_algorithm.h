@@ -42,6 +42,7 @@ class PCSTCoreAlgorithm {
         double pause;          // pause sum
         uint32_t pauses;       // number of pauses
         ClusterId top;
+        ClusterId top_state;   // state of the top cluster (kTopActive / kTopInactive / kTopRoot)
     };
 
     void initialize();
@@ -53,11 +54,13 @@ class PCSTCoreAlgorithm {
                         EdgeId merge_edge_idx, double event_time, double remainder);
     void mark_nodes_as_good(ClusterId start_cluster_index);
     [[nodiscard]] CoreAlgorithmResult build_core_result();
+    void release_working_memory();
 
     FORCE_INLINE PathSums get_sums(EdgePartId edge_part_index);
+    FORCE_INLINE void prefetch_upcoming();
 
     FORCE_INLINE bool is_active(ClusterId cluster_idx) const noexcept {
-        return clusters_[cluster_idx].skip_up == ClusterHot::kTopActive;
+        return up_[cluster_idx] == ClusterHot::kTopActive;
     }
 
     FORCE_INLINE uint32_t& part_state(EdgePartId part) noexcept {
@@ -82,10 +85,15 @@ class PCSTCoreAlgorithm {
     double eps_ = 1e-6;
     int num_active_clusters_ = 0;
     int32_t num_created_clusters_ = 0;
+    ClusterId root_cluster_ = kInvalidClusterId;  // current top-level cluster containing the root
 
     LargeVector<ClusterHot> clusters_;
+    // Skip pointer of each cluster (>= 0 once merged), or the state of a top-level cluster
+    // (ClusterHot::kTop*). Kept apart from ClusterHot: the dependent pointer chase of get_sums
+    // runs over this compact array (16 clusters per cache line), and the sums it needs can then
+    // be loaded in parallel.
+    LargeVector<ClusterId> up_;
     LargeVector<ClusterCold> cluster_cold_;
-    std::vector<uint8_t> cluster_contains_root_;
     // Merge tree (written sequentially, read by the final extraction).
     LargeVector<ClusterId> cluster_child_cluster_1_;
     LargeVector<ClusterId> cluster_child_cluster_2_;
@@ -95,8 +103,13 @@ class PCSTCoreAlgorithm {
     std::vector<InactiveMergeEvent> inactive_merge_events_;
 
     MonotoneRadixQueue<EventEntry> events_;
-    std::vector<ParkedEntry> parked_;  // storage of the parked lists
-    LargeVector<double> base_pause_;    // per part: pause sum on its path at scheduling time
+    // Storage of the parked lists. Reserved for 2 entries per edge (address space only: pages are
+    // touched when used), so that it does not get copied as it grows.
+    LargeVector<ParkedEntry> parked_;
+    // Per part: pause sum on its path when its pending event was created. Only meaningful when the
+    // part's pause count (EdgeRec::base_pauses) is not zero: a zero count means a zero sum, so the
+    // array is neither initialised nor written for parts without pauses.
+    LargeVector<double> base_pause_;
     // Nodes known to belong to the root cluster (filled lazily). The root cluster never grows
     // again, so events of edge parts at these nodes can be dropped without a path lookup.
     std::vector<uint8_t> node_in_root_cluster_;

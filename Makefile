@@ -1,8 +1,10 @@
 # Makefile for pcst_fast C++ library and Python bindings
 
 CXX = g++
-CXXFLAGS_BASE = -std=c++23 -O3 -Wall -Wextra -pedantic -fPIC
+CXXFLAGS_BASE = -std=c++23 -O3 -Wall -Wextra -pedantic -fPIC -ffp-contract=off
 # No -ffast-math: it breaks the infinity handling of the core algorithm (see setup.py).
+# -ffp-contract=off: no fused multiply-add contraction, so that results (and the golden corpus
+# fingerprints) do not depend on the compiler or the target CPU.
 CXXFLAGS_RELEASE = $(CXXFLAGS_BASE) -DNDEBUG -march=native -fomit-frame-pointer -flto
 CXXFLAGS_DEBUG = $(CXXFLAGS_BASE) -g
 LDFLAGS =
@@ -47,7 +49,7 @@ else
 endif
 
 CORE_SRCS = $(wildcard $(SRCDIR)/*.cc $(SRCDIR)/pruning/*.cc)
-TEST_NAMES = logger end_to_end pcst_core_algorithm no_pruner simple_pruner gw_pruner strong_pruner pcst_performance
+TEST_NAMES = logger end_to_end pcst_core_algorithm radix_queue no_pruner simple_pruner gw_pruner strong_pruner golden_corpus pcst_performance
 TEST_BASE_SRCS = $(foreach test,$(TEST_NAMES),$(TESTDIR)/$(test)_test.cc)
 BINDING_SRC = $(BINDINGSDIR)/pcst_fast_pybind.cc
 GTEST_SRCS = $(EXTERNALDIR)/googletest/googletest/src/gtest-all.cc

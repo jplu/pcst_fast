@@ -149,6 +149,9 @@ extra_compile_args = [
     # and on exact floating-point tie handling. Neither flag gave a measurable speed-up.
     "-fomit-frame-pointer",
     "-flto",
+    # No fused multiply-add contraction (clang contracts by default): results must not depend
+    # on the compiler or the target CPU.
+    "-ffp-contract=off",
 ]
 extra_link_args = []
 

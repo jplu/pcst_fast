@@ -27,7 +27,8 @@ static_assert(sizeof(EdgeRec) == 32);
 // deactivates and is later merged back into an active cluster), the events of its parts are
 // delayed by the pause. Pauses are accumulated along the merge tree like moats; the pause count
 // and sum on the part's path when its pending event was created are kept per part
-// (EdgeRec::base_pauses, base pause sums), so an entry is delayed when its path count changed.
+// (EdgeRec::base_pauses, PCSTCoreAlgorithm::base_pause_), so an entry is delayed when its path
+// count changed. A zero count means a zero sum: the sum is only stored for non-zero counts.
 // Stale entries (older versions of a part's event, merged clusters) are skipped when popped.
 struct EventEntry {
     double key;
@@ -43,17 +44,19 @@ struct ParkedEntry {
 };
 
 // Cluster fields touched by edge events (path lookups), 32 bytes (two clusters per line).
-// `skip_up` doubles as the activity flag of a top-level cluster: a cluster that has been
-// merged has a non-negative skip pointer and is never active.
+// The skip pointer of each cluster is kept apart, in PCSTCoreAlgorithm::up_: a non-negative
+// value once the cluster has been merged, otherwise the state of the top-level cluster (one of
+// the kTop* values below; a merged cluster is never active).
 struct alignas(32) ClusterHot {
     static constexpr ClusterId kTopInactive = -1;
     static constexpr ClusterId kTopActive = -2;
+    static constexpr ClusterId kTopRoot = -3;    // inactive top-level cluster containing the root
 
-    double skip_sum;           // moat sum along the skip_up pointer
-    double skip_pause;         // pause sum along the skip_up pointer
+    double skip_sum;           // moat sum along the skip pointer
+    double skip_pause;         // pause sum along the skip pointer
     double start_or_moat;      // active: time the cluster started growing; inactive: its moat
-    ClusterId skip_up;         // >= 0: skip pointer of a merged cluster; otherwise kTop*
-    uint32_t skip_pauses;      // number of pauses along the skip_up pointer
+    int32_t unused;
+    uint32_t skip_pauses;      // number of pauses along the skip pointer
 };
 
 static_assert(sizeof(ClusterHot) == 32);
