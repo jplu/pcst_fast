@@ -91,6 +91,25 @@ never go back, so push/pop are amortised O(1) with sequential memory accesses on
     instead of one random read-modify-write per entry, with rows in phase-1 edge order (the strong
     pruner's floating-point sums and tie-breaking depend on that order).
 *   The strong pruner works on flat per-component arrays in BFS order.
+*   **GW pruner:** it does no floating-point arithmetic, so its output only depends on sets
+    (deleted nodes, necessary clusters), not on any visiting order. On the grids a deletion walk
+    removes ~1.02 nodes on average and a merge-tree walk takes ~1.5 steps.
+    *   Its own neighbour lists hold node ids only (the deletion walk is a reachability query: no
+        costs, no ordering), built on the first deletion in two sequential steps: pairs are
+        distributed to at most 2048 buckets by the high bits of their node, then each bucket (in
+        cache) is counting sorted into the final arrays.
+    *   The necessity flags are a bitmap (cleared in O(#clusters / 64), stays in cache); the
+        merge-tree walks read `cluster_merged_into` directly.
+    *   The reverse loop prefetches in two stages: at distance 16 the addresses known from the
+        edge (deletion flags, parents of the endpoints' singleton clusters, neighbour bounds of
+        the inactive node), at distance 8 those that need a value from these lines.
+    *   About -40% on the 1M-node grids, -42 to -49% on large trees, caterpillars and stars,
+        -9% on a 1.5M-node path (tiny final forest). Outputs identical to the previous version
+        on 20,000 random instances (all pruners, also under ASan/UBSan) and 50 large ones.
+    *   Tried and dropped: a direct counting sort of the neighbour lists (one random
+        read-modify-write per pair: 4x slower at 1M nodes); a copy of `cluster_merged_into` with
+        the necessity flag packed in (faster on dense forests, but its O(#clusters) copy made
+        large graphs with small forests slower).
 
 ### Results
 
@@ -133,14 +152,17 @@ per-cluster parked blocks; prefetching parked events on resume.
 
 1.  Lazy invalidation keeps stale entries in the event queue until they are popped, and the parked
     entries of a run are only released at the end of the run.
-2.  Pruners build an adjacency list of the phase-1 forest; working directly on the edge list would
-    save memory at the cost of algorithmic complexity.
+2.  The strong pruner builds an adjacency list of the phase-1 forest (16-byte entries with costs);
+    working directly on the edge list would save memory at the cost of algorithmic complexity. The
+    GW pruner's neighbour lists are 4-byte node ids (peak about 3.5x smaller).
 
 **III. Design & Testing**
 
 1.  **GW pruner coupling:** `GWPruner` depends on the core's merge history (`cluster_merged_into`,
-    `inactive_merge_events`), which makes testing it in isolation harder (its unit test only covers
-    the case without inactive merges; the other cases are covered end-to-end).
+    `inactive_merge_events`), which makes testing it in isolation harder. Its unit tests use
+    hand-built merge histories (no inactive merge, deletion of a non-necessary inactive side,
+    inactive cluster made necessary by a later kept edge, missing merge tree); the other cases
+    are covered end-to-end.
 2.  **Core unit tests:** the core is tested through its constructor checks and end-to-end tests;
     direct tests of the event queue and of the pause bookkeeping would localise failures better.
 3.  **Statistics:** the edge-event counters reflect the lazy queue (stale entries are skipped
