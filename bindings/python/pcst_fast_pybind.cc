@@ -24,6 +24,18 @@
 namespace py = pybind11;
 using namespace cluster_approx;
 
+// NumPy array taking over the buffer of `values` (no copy): a capsule owns the vector and frees
+// it with the array.
+template <typename T>
+py::array_t<T> to_numpy(std::vector<T>&& values) {
+    auto owner = std::make_unique<std::vector<T>>(std::move(values));
+    const T* data = owner->data();
+    const auto size = static_cast<py::ssize_t>(owner->size());
+    py::capsule base(owner.get(), [](void* p) { delete static_cast<std::vector<T>*>(p); });
+    owner.release();  // now owned by the capsule
+    return py::array_t<T>(size, data, base);
+}
+
 LogLevel map_verbosity_to_log_level(int verbosity_level) {
     if (verbosity_level <= 0) return LogLevel::FATAL;
     if (verbosity_level == 1) return LogLevel::ERROR;
@@ -183,17 +195,7 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
     logger.log(LogLevel::INFO, "Pruning finished. Result: {} nodes, {} edges.",
                final_result.nodes.size(), final_result.edges.size());
 
-    py::array_t<NodeId> result_nodes_array(final_result.nodes.size());
-    py::buffer_info result_nodes_info = result_nodes_array.request();
-    NodeId* result_nodes_ptr = static_cast<NodeId*>(result_nodes_info.ptr);
-    std::copy(final_result.nodes.begin(), final_result.nodes.end(), result_nodes_ptr);
-
-    py::array_t<EdgeId> result_edges_array(final_result.edges.size());
-    py::buffer_info result_edges_info = result_edges_array.request();
-    EdgeId* result_edges_ptr = static_cast<EdgeId*>(result_edges_info.ptr);
-    std::copy(final_result.edges.begin(), final_result.edges.end(), result_edges_ptr);
-
-    return std::make_pair(result_nodes_array, result_edges_array);
+    return std::make_pair(to_numpy(std::move(final_result.nodes)), to_numpy(std::move(final_result.edges)));
 }
 
 PYBIND11_MODULE(pcst_fast, m) {
@@ -261,6 +263,8 @@ PYBIND11_MODULE(pcst_fast, m) {
                 - edges: A 1D numpy array of selected edge indices (int32), corresponding to the
                          indices in the input "costs" and "edges" arrays, forming the solution forest.
                 The arrays are not guaranteed to be sorted (sort them with numpy.sort if needed).
+                They hold the C++ results directly (no copy). Events that happen at exactly the
+                same time are processed in edge index order, so the result is deterministic.
 
         Raises:
             TypeError: If edges is not an integer array or nested list of integers.

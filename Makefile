@@ -25,7 +25,6 @@ LIBDIR = lib
 PYTHON_MODULE_DIR = .
 
 PYTHON = python3
-PYTHON_CONFIG = $(PYTHON)-config
 RM = rm -f
 RMDIR = rm -rf
 MKDIR_P = mkdir -p
@@ -39,7 +38,8 @@ INCLUDES = -I$(INCLUDEDIR) \
            -I$(EXTERNALDIR)/googletest/googletest/include \
            -I$(EXTERNALDIR)/pybind11/include
 
-PYTHON_CFLAGS := $(shell $(PYTHON_CONFIG) --cflags)
+# Headers of the interpreter itself ($(PYTHON)-config does not exist in virtual environments).
+PYTHON_CFLAGS := -I$(shell $(PYTHON) -c "import sysconfig; print(sysconfig.get_paths()['include'])")
 # Extension modules must not link against libpython (the interpreter provides the symbols);
 # linking it breaks statically-linked Python builds. macOS needs dynamic lookup instead.
 ifeq ($(shell uname -s),Darwin)
@@ -84,7 +84,7 @@ DIRS_TO_CREATE = $(filter-out ., $(OBJDIR_RELEASE)/src $(OBJDIR_RELEASE)/src/pru
                    $(OBJDIR_DEBUG)/src $(OBJDIR_DEBUG)/src/pruning $(OBJDIR_DEBUG)/tests $(OBJDIR_DEBUG)/tests/pruning $(OBJDIR_DEBUG)/gtest \
                    $(BINDIR) $(LIBDIR) $(PYTHON_MODULE_DIR))
 
-.PHONY: all test clean python_binding run_tests build_tests check_compiler astyle content benchmark
+.PHONY: all test test_python clean python_binding run_tests build_tests check_compiler astyle content benchmark
 
 check_compiler:
 	@echo "--- Checking Compiler Version ---"
@@ -148,7 +148,26 @@ $(PYTHON_MODULE): $(BINDING_OBJS_RELEASE) $(CORE_OBJS_RELEASE)
 	@echo "Linking Python module $@"
 	$(CXX) $(CXXFLAGS_RELEASE) $(LDFLAGS_RELEASE) $(BINDING_OBJS_RELEASE) $(CORE_OBJS_RELEASE) $(PYTHON_CFLAGS) $(PYTHON_LDFLAGS) -o "$@" -shared $(LDLIBS)
 
+# The Python tests run after the C++ ones, also with -j (not as a parallel prerequisite).
 test: check_compiler run_tests
+	@$(MAKE) --no-print-directory test_python
+
+# Python tests (tests/test_pcst_fast.py, standard unittest; pytest collects them too). They run
+# the module built by python_binding for $(PYTHON), so they need numpy, like the module itself:
+# without numpy they are skipped with a warning (REQUIRE_PYTHON_TESTS=1 makes that an error).
+# Example with a virtual environment: make test PYTHON=.venv/bin/python
+test_python:
+	@if $(PYTHON) -c "import numpy" 2>/dev/null; then \
+		$(MAKE) --no-print-directory python_binding && \
+		echo "--- Running Python tests ($(PYTHON)) ---" && \
+		PYTHONPATH="$(CURDIR)$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTHON) -m unittest discover -s $(TESTDIR) -p 'test_*.py' && \
+		echo "Python tests passed."; \
+	elif [ "$(REQUIRE_PYTHON_TESTS)" = "1" ]; then \
+		echo "Error: $(PYTHON) cannot import numpy: the Python tests cannot run." >&2; \
+		exit 1; \
+	else \
+		echo "WARNING: Python tests SKIPPED: $(PYTHON) cannot import numpy (run e.g. make test PYTHON=/path/to/python; REQUIRE_PYTHON_TESTS=1 makes this an error)." >&2; \
+	fi
 
 build_tests: check_compiler $(TEST_EXECS)
 

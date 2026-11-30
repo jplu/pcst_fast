@@ -22,7 +22,8 @@ struct alignas(32) EdgeRec {
 static_assert(sizeof(EdgeRec) == 32);
 
 // Pending event of the queues: an edge part (`id` = part) or a cluster deactivation
-// (`id` = cluster). `key` is the event time computed when the entry was created; for edge parts
+// (`id` = cluster). Simultaneous events are processed in `id` order (MonotoneRadixQueue).
+// `key` is the event time computed when the entry was created; for edge parts
 // it assumed that the clusters containing the part keep growing. When a cluster pauses (it
 // deactivates and is later merged back into an active cluster), the events of its parts are
 // delayed by the pause. Pauses are accumulated along the merge tree like moats; the pause count
@@ -50,7 +51,10 @@ struct ParkedEntry {
 struct alignas(32) ClusterHot {
     static constexpr ClusterId kTopInactive = -1;
     static constexpr ClusterId kTopActive = -2;
-    static constexpr ClusterId kTopRoot = -3;    // inactive top-level cluster containing the root
+    static constexpr ClusterId kTopRoot = -3;      // inactive top-level cluster containing the root
+    // Inactive node deactivated at initialisation (zero prize): the pending events of its edge
+    // parts are implicit (PCSTCoreAlgorithm::node_parts_) until it resumes.
+    static constexpr ClusterId kTopImplicit = -4;
 
     double skip_sum;           // moat sum along the skip pointer
     double skip_pause;         // pause sum along the skip pointer

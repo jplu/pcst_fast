@@ -24,18 +24,24 @@ remains to be done.
     `setup.py` builds portable wheels (no `-march=native`); only the Makefile benchmark uses it.
     No OpenMP.
 8.  **Python binding:** edges may be int32 arrays (used without copy), int64 arrays or nested
-    lists; prizes and costs are float64. The GIL is released during the computation.
+    lists; prizes and costs are float64. The GIL is released during the computation. The result
+    arrays take over the buffers of the C++ results (no copy: a capsule frees them with the
+    array).
 
 ## **Behaviour compared to the original package**
 
 The outputs are the original algorithm's, except for the following deliberate differences.
 
-1.  **Tie-breaking.** Events at exactly the same time may be processed in another order than in
-    the original, which can select different but equally valid edges. This only happens with exact
-    ties (typically integer-valued inputs); on real-valued inputs the outputs are the original
-    ones (see the benchmark). The rule that a cluster deactivation wins a tie against an edge
-    event is kept (`TieBetweenEdgeAndDeactivationDeactivatesFirst`). `Medium1TestRootedGWPruning`
-    pins one such case (edge 17 instead of the original's 16).
+1.  **Tie-breaking.** Events at exactly the same time are processed in a fixed order: cluster
+    deactivations first (a deactivation wins a tie against an edge event, as in the original:
+    `TieBetweenEdgeAndDeactivationDeactivatesFirst`), in cluster index order, then edge events in
+    edge index order (an edge's first endpoint before its second). This order only depends on
+    the event times, not on how or when the events were scheduled internally. The original's
+    order on ties depends on the internal structure of its heaps, so with exact ties (typically
+    integer-valued inputs) the two can select different but equally valid edges; on real-valued
+    inputs the outputs are the original ones (see the benchmark). `Medium1TestRootedGWPruning`
+    pins one such case (edge 13, the smallest index of three equivalent edges, where the original
+    keeps 16), and so does the Python test `test_simultaneous_events_go_to_the_smallest_edge_index`.
 2.  **Scale invariance.** Edge events are processed strictly before deactivations
     (`edge_time < cluster_time`) and merges use the original relative test
     (`remainder < eps * cost || remainder == 0`), without absolute tolerances: multiplying all
@@ -47,28 +53,40 @@ The outputs are the original algorithm's, except for the following deliberate di
 5.  **Robustness:** infinite prizes do not break the main loop; denormal costs terminate (an edge
     whose next event would not advance time is treated as tight, `DenormalCostsTerminate`); NaN
     and negative values are rejected.
+6.  **Rounding.** Some event times are computed directly instead of through an intermediate event
+    (zero-prize nodes, see Implementation): the same values in exact arithmetic, rounded
+    differently. In the golden corpus, this changes the outputs of 319 of the 3,318 instances
+    with extreme values (denormals mixed with 1e300 and infinities, where the moat sums lose all
+    precision anyway) and of no other instance.
 
 ## **Implementation**
 
 The core is bound by the latency of dependent random memory accesses (~100 ns each once the
-working set exceeds a few MB). Most choices below reduce or hide that latency without changing the
-sequence of operations, so the outputs do not depend on them.
+working set exceeds a few MB). Most choices below reduce or hide that latency, or avoid events
+that do no useful work, without changing the order in which the events are processed, so the
+outputs do not depend on them (up to rounding, Behaviour 6).
 
 ### Core
 
-*   **One monotone event queue** (`MonotoneRadixQueue`, radix heap on the bit patterns of
-    non-negative doubles) for all edge-part events, and a second one (FIFO on equal keys) for
+*   **One monotone event queue** (`MonotoneRadixQueue`, radix heap on the 96-bit values (bit
+    pattern of the non-negative double key, id)) for all edge-part events, and a second one for
     cluster deactivations, peeked without being reorganised.
-    *   **Contract:** increasing keys, equal keys last pushed first (first pushed first for the
-        deactivations). The results, tie-breaking included, depend on exactly this order:
-        `tests/radix_queue_test.cc` checks it against a reference binary heap.
-    *   **Sorted run:** the smallest elements (up to 64) are kept in exact pop order. A small lowest
-        bucket is sorted into the run directly; a large one is redistributed around its minimum;
-        following buckets are absorbed while they fit; smaller pushes are inserted at their place.
-        Each bucket's minimum is maintained incrementally.
+    *   **Contract:** entries come out by increasing (key, id), whatever the order of the pushes.
+        The results, tie-breaking included, depend on exactly this order, and not on when or in
+        which order the events were pushed: `tests/radix_queue_test.cc` checks it against a
+        reference binary heap.
+    *   **Sorted run:** the smallest entries (up to 64) are kept in exact pop order. A small
+        lowest bucket is sorted into the run directly; a large one is redistributed around its
+        minimum. The 4 lowest levels are the bytes of the id (entries with the key of the last
+        minimum): such a bucket is radix sorted by id into the run, so that large groups of equal
+        times (integer inputs) only cost a few sequential passes. Following buckets are absorbed
+        while they fit; smaller pushes are inserted at their place, or go to a small side heap
+        when that would move more than 64 entries. Each bucket's minimum is maintained
+        incrementally.
     *   **Prefetch pipeline:** after every pop the core prefetches each upcoming event in four
-        stages (distance 15: its edge record; 7: its endpoints' clusters; 3: their parents; 1: their
-        grandparents), each stage loading what the previous one fetched.
+        stages (distance 15: its edge record; 7: its endpoints' clusters; 3: their parents, or the
+        start of the part list of an endpoint with implicit parking; 1: their grandparents, or
+        that part list), each stage loading what the previous one fetched.
 *   **Lazy invalidation:** an edge part's state carries a version; rescheduling pushes a new entry
     and stale ones are skipped when popped. Deleted parts are invalidated the same way.
 *   **Pauses and parking:** an inactive cluster's parts stop progressing. Events popped while their
@@ -76,9 +94,20 @@ sequence of operations, so the outputs do not depend on them.
     into an active cluster. Pause sums and counts are accumulated along the merge tree like moats;
     an entry whose path pause count changed since it was created is pushed back with the delay.
     Events of nodes known to be in the root cluster are dropped.
+*   **Zero-prize nodes (implicit parking):** nodes with a zero prize (most nodes of typical
+    inputs) deactivate at time 0, before any edge event: they are created inactive, in index order
+    while more clusters than the target are active. The events of their edge parts are never
+    queued while they are inactive: their parts are listed by node (counting sort in two
+    sequential steps, like the pruners' adjacency lists) and pushed when the node resumes, with
+    the times they would have had. An edge between a growing node and such a node directly gets
+    the times that its first event, which would only find the node inactive, would set (the
+    growing side covers the whole cost, the other side is re-examined when the node resumes),
+    both at initialisation and when a node resumes. On the 1M-node grid (70% zero prizes), the
+    popped entries go from 7.3 M to 3.7 M, the edge events from 3.3 M to 2.4 M and the
+    deactivations from 0.95 M to 0.25 M, and the queue holds far fewer entries.
 *   **Merge tree:** path halving on skip pointers, kept in a compact array (`up_`, 4 bytes per
     cluster) apart from the sums (`ClusterHot`, 32 bytes); the state of a top-level cluster
-    (active, inactive, root) is encoded in its skip pointer.
+    (active, inactive, inactive with implicit parking, root) is encoded in its skip pointer.
 *   **Memory:** 16-byte queue entries, 32-byte `EdgeRec`, `ClusterHot` and `ClusterCold`; large
     arrays in 2 MiB huge pages (`HugePageAllocator`, no zero-filling); merged clusters initialised
     when created; pause sums only stored for non-zero pause counts; all working memory released at
@@ -109,6 +138,10 @@ sequence of operations, so the outputs do not depend on them.
 *   Unit tests for the core, the event queue (`radix_queue_test`), each pruner (including GW with
     hand-built merge histories), end-to-end tests with hand-checked subgraphs, a performance test,
     Python tests (`tests/test_pcst_fast.py`).
+*   **Python tests** are part of `make test` (`make test_python`): standard `unittest` (pytest
+    collects them too), run against the module built for `$(PYTHON)` (`make test
+    PYTHON=.venv/bin/python` for a virtual environment). They need numpy, like the module: without
+    it they are skipped with a warning, or fail with `REQUIRE_PYTHON_TESTS=1`.
 *   **Golden corpus** (`tests/golden_corpus_test.cc`, ~10 s): 20,000 deterministic random instances
     (`tests/golden_corpus.h`: grids, trees with extra edges, shuffled edge lists, sparse disconnected
     graphs, caterpillars; small integers, reals, zeros, powers of two, dyadic values, infinities,
@@ -133,66 +166,75 @@ On all these cases both versions return the same subgraphs.
 
 | Graph | Mode | Original | Current | Speed-up | RAM original | RAM current |
 | :-- | :-- | --: | --: | --: | --: | --: |
-| 160k nodes / 320k edges | unrooted, none | 2.87 s | 0.42 s | x6.9 | 142 MB | 110 MB |
-| 160k nodes / 320k edges | unrooted, gw | 3.07 s | 0.43 s | x7.2 | 142 MB | 110 MB |
-| 160k nodes / 320k edges | unrooted, strong | 3.07 s | 0.42 s | x7.3 | 142 MB | 110 MB |
-| 160k nodes / 320k edges | rooted, gw | 2.61 s | 0.40 s | x6.6 | 142 MB | 108 MB |
-| 160k nodes / 320k edges | rooted, strong | 2.86 s | 0.40 s | x7.2 | 142 MB | 107 MB |
-| 1M nodes / 2M edges | unrooted, none | 31.6 s | 3.21 s | x9.8 | 809 MB | 664 MB |
-| 1M nodes / 2M edges | unrooted, gw | 32.1 s | 3.34 s | x9.6 | 826 MB | 666 MB |
-| 1M nodes / 2M edges | unrooted, strong | 31.6 s | 3.20 s | x9.9 | 825 MB | 666 MB |
-| 1M nodes / 2M edges | rooted, gw | 24.8 s | 2.91 s | x8.5 | 805 MB | 633 MB |
-| 1M nodes / 2M edges | rooted, strong | 26.1 s | 3.03 s | x8.6 | 812 MB | 632 MB |
+| 160k nodes / 320k edges | unrooted, none | 2.99 s | 0.25 s | x12.0 | 142 MB | 80 MB |
+| 160k nodes / 320k edges | unrooted, gw | 3.21 s | 0.26 s | x12.5 | 142 MB | 80 MB |
+| 160k nodes / 320k edges | unrooted, strong | 3.33 s | 0.28 s | x12.1 | 142 MB | 81 MB |
+| 160k nodes / 320k edges | rooted, gw | 2.52 s | 0.21 s | x11.9 | 142 MB | 76 MB |
+| 160k nodes / 320k edges | rooted, strong | 2.42 s | 0.22 s | x10.9 | 142 MB | 76 MB |
+| 1M nodes / 2M edges | unrooted, none | 30.3 s | 2.14 s | x14.2 | 813 MB | 477 MB |
+| 1M nodes / 2M edges | unrooted, gw | 34.1 s | 2.28 s | x15.0 | 828 MB | 478 MB |
+| 1M nodes / 2M edges | unrooted, strong | 33.7 s | 2.28 s | x14.8 | 828 MB | 478 MB |
+| 1M nodes / 2M edges | rooted, gw | 27.3 s | 1.86 s | x14.7 | 802 MB | 441 MB |
+| 1M nodes / 2M edges | rooted, strong | 27.0 s | 1.99 s | x13.6 | 813 MB | 442 MB |
 
 The same comparison through the Python API (`pcst_fast.pcst_fast(edges, prizes, costs, root, 1,
 pruning)`, int64 edge array, both modules built with `-O3` and the current one with the flags of
-`setup.py`; Python 3.13, numpy 2.5; same kind of grids generated with numpy, median of several
-calls). Again both versions return the same subgraphs on every case.
+`setup.py`, the original one against pybind11 3.0 (its bundled pybind11 predates Python 3.13);
+Python 3.13, numpy 2.5; same kind of grids generated with numpy, median of several calls). Again
+both versions return the same subgraphs on every case.
 
 | Graph | Mode | Original | Current | Speed-up | RAM original | RAM current |
 | :-- | :-- | --: | --: | --: | --: | --: |
-| 160k nodes / 320k edges | unrooted, none | 2.85 s | 0.40 s | x7.1 | 183 MB | 147 MB |
-| 160k nodes / 320k edges | unrooted, gw | 3.15 s | 0.44 s | x7.2 | 182 MB | 147 MB |
-| 160k nodes / 320k edges | unrooted, strong | 3.29 s | 0.44 s | x7.6 | 182 MB | 147 MB |
-| 160k nodes / 320k edges | rooted, gw | 2.95 s | 0.42 s | x7.0 | 182 MB | 146 MB |
-| 160k nodes / 320k edges | rooted, strong | 3.20 s | 0.44 s | x7.3 | 182 MB | 146 MB |
-| 1M nodes / 2M edges | unrooted, none | 30.5 s | 3.31 s | x9.2 | 891 MB | 729 MB |
-| 1M nodes / 2M edges | unrooted, gw | 30.3 s | 3.31 s | x9.2 | 914 MB | 729 MB |
-| 1M nodes / 2M edges | unrooted, strong | 30.3 s | 3.35 s | x9.0 | 914 MB | 728 MB |
-| 1M nodes / 2M edges | rooted, gw | 24.5 s | 2.84 s | x8.6 | 878 MB | 681 MB |
-| 1M nodes / 2M edges | rooted, strong | 23.9 s | 2.87 s | x8.3 | 893 MB | 681 MB |
+| 160k nodes / 320k edges | unrooted, none | 2.86 s | 0.24 s | x11.8 | 183 MB | 118 MB |
+| 160k nodes / 320k edges | unrooted, gw | 3.21 s | 0.26 s | x12.4 | 183 MB | 118 MB |
+| 160k nodes / 320k edges | unrooted, strong | 3.29 s | 0.27 s | x12.4 | 183 MB | 118 MB |
+| 160k nodes / 320k edges | rooted, gw | 3.03 s | 0.26 s | x11.5 | 183 MB | 117 MB |
+| 160k nodes / 320k edges | rooted, strong | 3.02 s | 0.27 s | x11.1 | 183 MB | 118 MB |
+| 1M nodes / 2M edges | unrooted, none | 31.2 s | 2.10 s | x14.9 | 896 MB | 549 MB |
+| 1M nodes / 2M edges | unrooted, gw | 33.9 s | 2.25 s | x15.1 | 915 MB | 549 MB |
+| 1M nodes / 2M edges | unrooted, strong | 34.2 s | 2.31 s | x14.8 | 915 MB | 548 MB |
+| 1M nodes / 2M edges | rooted, gw | 25.5 s | 1.96 s | x13.0 | 879 MB | 510 MB |
+| 1M nodes / 2M edges | rooted, strong | 26.4 s | 2.04 s | x12.9 | 894 MB | 510 MB |
 
 RAM columns (both tables): peak resident memory of the whole process for one call, measured
 separately from the timings (`ru_maxrss`). It includes the input graph and, in Python, the
-interpreter and numpy: about 60 MB (160k nodes) and 190 MB (1M nodes) before the call, the same for
+interpreter and numpy: about 55 MB (160k nodes) and 155 MB (1M nodes) before the call, the same for
 both versions.
 
-On the 1M-node grid the core takes ~95% of the time (unrooted: core ~3.1 s, strong pruning
-~0.17 s, GW pruning ~0.15 s).
+On the 1M-node grid the core takes ~90% of the time (unrooted: core ~1.95 s, of which ~0.2 s of
+initialisation; strong pruning ~0.16 s, GW pruning ~0.14 s).
+
+Beyond these grids, a differential test against the original package on 23,000 random
+real-valued instances (grids, trees with extra edges, sparse graphs and caterpillars with up to
+3,000 nodes and shuffled edges; in two thirds of them 50 to 95% of the prizes are zero; rooted
+and unrooted with 1 to 3 clusters) found no difference in the outputs of any pruner.
 
 ## **Remaining Improvements**
 
+Ideas not tried yet, by theme. What has already been measured without gain is listed separately
+below (Already Tried), so that it is not retried.
+
 **I. Performance**
 
-1.  **Core.** Profile on the 1M-node grid: resuming parked events in `merge_clusters` ~24% (list
-    walk, staleness checks, pushes), `get_sums` ~13%, the prefetch pipeline ~13% (mostly latency it
-    hides), queue work ~12%, vector growth ~10%, initialisation ~5% (page faults of ~200 MB of fresh
-    arrays). About half of the popped entries do no useful work (stale versions, events parked
-    while their cluster is inactive and popped again when it resumes). Avoiding that would need
-    per-cluster event lists, which changes the order of equal-time events and so the
-    tie-breaking: the golden corpus validity test would then be the safety net, with a
-    regenerated reference.
-2.  **Python output:** results are copied from `std::vector` into new NumPy arrays; arrays owning
-    the C++ buffers (`py::capsule`) would avoid the copy (a few ms for millions of nodes).
-3.  Already measured without gain, not worth retrying: per-cluster pairing heaps or array heaps;
-    blocks of parked entries per cluster; resuming parked entries in two passes; bulk-reserving
-    the queues at initialisation; storing edges sorted by endpoint; a 64-byte `EdgeRec`;
-    speculative walkers; PGO and `-march=native`; huge pages for the filtered phase-1 edges;
-    other prefetch distances or run sizes (64 is best).
+Where the time goes (1M-node grid, unrooted): ~0.2 s of initialisation and ~1.7 s of main loop,
+which pops 3.7 M entries: 2.4 M edge events (0.97 M merges, 0.93 M edges found inside a single
+cluster, 0.46 M growth events), 1.3 M stale entries (mostly the other part of those edges, and of
+rescheduled ones) and 0.25 M deactivations (0.21 M of merged clusters); 2 M events are pushed when
+zero-prize nodes resume. Every edge being examined at least once, the event count is close to the
+minimum of this scheme: most of the remaining time is the latency of the path walks (two per edge
+event) and of the queue.
+
+1.  **Stale entries** (1.3 M pops): avoiding them needs an addressable queue (decrease-key in
+    place) instead of lazy invalidation. Not to be confused with per-cluster heaps (Already
+    Tried): this would keep a single global queue.
+2.  **Implicit parking for positive-prize nodes:** nodes that deactivate alone before their first
+    events still park them one by one when they are popped; extending implicit parking to them
+    needs the part lists of all nodes (memory and build time to weigh against the gain).
 
 **II. Memory**
 
-1.  Lazy invalidation keeps stale entries in the event queue until they are popped.
+1.  Lazy invalidation keeps stale entries in the event queue until they are popped (same remedy
+    as I.1).
 2.  The strong pruner's adjacency holds 16-byte entries (neighbour and cost); working directly on
     the edge list would save memory at the cost of algorithmic complexity.
 
@@ -201,17 +243,34 @@ On the 1M-node grid the core takes ~95% of the time (unrooted: core ~3.1 s, stro
 1.  `GWPruner` depends on the core's merge history (`cluster_merged_into`,
     `inactive_merge_events`); its unit tests use hand-built histories, the other cases are covered
     end to end and by the golden corpus.
-2.  The pause bookkeeping of the core has no direct unit test (it is covered end to end and by
-    the golden corpus).
-3.  The edge-event statistics reflect the lazy queue (stale entries are not counted) and are not
-    exposed to Python.
+2.  The pause bookkeeping and the implicit parking of the core have no direct unit test (they are
+    covered end to end, by the golden corpus and by its assertions in debug builds).
+3.  The statistics count the events actually processed (neither the stale entries nor the
+    events that implicit parking avoids) and are not exposed to Python.
 
 **IV. Correctness & Robustness**
 
-1.  Exact ties remain sensitive to the processing order (see Behaviour 1).
-2.  The Python tests need numpy and are not part of `make test`.
+1.  That the outputs are the original's on real-valued inputs (Behaviour 1) is only checked by
+    the benchmark and a one-off differential test (23,000 random instances), not by the test
+    suite: it needs the original package (`25ab31a`).
 
 **V. Usability**
 
 1.  Allow passing a Python logger instead of the C-level `StderrLogger`.
 2.  Expose `Statistics` to Python.
+
+## **Already Tried**
+
+Measured without gain (or with a loss) on the 1M-node grid, not worth retrying:
+
+*   **Event queue structure:** per-cluster pairing heaps or array heaps; bulk-reserving the queues
+    at initialisation; other run sizes (64 is best); sorting groups of equal keys by id with
+    `std::sort` instead of radix passes (core ~20% slower on integer inputs).
+*   **Parked events:** blocks of parked entries per cluster; resuming parked entries in two
+    passes.
+*   **Memory layout:** storing edges sorted by endpoint; a 64-byte `EdgeRec`; huge pages for the
+    filtered phase-1 edges.
+*   **Prefetching:** other prefetch distances; speculative walkers; prefetching the clusters of
+    the next deactivations, or the pause sums written when a zero-prize node resumes (~1%, within
+    noise).
+*   **Compilation:** PGO and `-march=native`.

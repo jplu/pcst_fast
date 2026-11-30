@@ -42,10 +42,11 @@ class PCSTCoreAlgorithm {
         double pause;          // pause sum
         uint32_t pauses;       // number of pauses
         ClusterId top;
-        ClusterId top_state;   // state of the top cluster (kTopActive / kTopInactive / kTopRoot)
+        ClusterId top_state;   // state of the top cluster (ClusterHot::kTop*)
     };
 
     void initialize();
+    void build_node_parts(int low_bits, std::vector<uint32_t>& bucket_start, size_t num_parts);
     void handle_edge_event(double event_time, EdgePartId edge_part_index, const PathSums& current);
     void handle_cluster_event(double cluster_event_time, ClusterId cluster_index);
     // u/v_repr_cluster: top-level clusters of the merge edge's endpoints (known by the caller).
@@ -67,11 +68,25 @@ class PCSTCoreAlgorithm {
         return edges_[part >> 1].state[part & 1];
     }
 
-    // Gives `part` a new pending event at `time` (invalidates any previous one). The event goes
-    // to the queue if the part's cluster is active, otherwise it is parked on the cluster.
+    // The node still has implicit parking (see node_parts_).
+    [[nodiscard]] FORCE_INLINE bool is_implicit(NodeId node) const noexcept {
+        return ((implicit_nodes_[static_cast<uint32_t>(node) >> 6] >> (node & 63)) & 1) != 0;
+    }
+
+    // Gives `part` a new pending event (invalidates any previous one), with `sums` its current
+    // path sums; returns its version.
+    FORCE_INLINE uint32_t new_version(EdgePartId part, const PathSums& sums);
+    // New pending event at `time` for a part of an active cluster (queued).
     FORCE_INLINE void schedule(EdgePartId part, double time, const PathSums& sums);
+    // New pending event for a part of an inactive cluster: frozen at the cluster's deactivation
+    // time, parked on the cluster until it resumes.
+    FORCE_INLINE void schedule_inactive(EdgePartId part, const PathSums& sums);
     FORCE_INLINE void park(ClusterId cluster_idx, EventEntry entry);
     FORCE_INLINE bool is_current(const EventEntry& entry) noexcept;
+    // Pushes back a pending event of a cluster that resumes growing after a pause.
+    FORCE_INLINE void resume(EventEntry entry, double pause, double event_time);
+    // Resumes the pending events of a node deactivated at initialisation (see node_parts_).
+    void resume_node_parts(NodeId node, double pause, double event_time);
 
     [[nodiscard]] static FORCE_INLINE constexpr EdgePartId get_other_edge_part_index(EdgePartId edge_part_index) noexcept {
         return edge_part_index ^ 1;
@@ -106,6 +121,15 @@ class PCSTCoreAlgorithm {
     // Storage of the parked lists. Reserved for 2 entries per edge (address space only: pages are
     // touched when used), so that it does not get copied as it grows.
     LargeVector<ParkedEntry> parked_;
+    // Edge parts of the nodes deactivated at initialisation (zero prize), grouped by node: the
+    // parts of node x are node_parts_[node_parts_start_[x] .. node_parts_start_[x + 1]). Such a
+    // node's pending events are implicit (ClusterHot::kTopImplicit): never queued while it is
+    // inactive, and found here when it resumes.
+    std::vector<uint32_t> node_parts_start_;
+    LargeVector<EdgePartId> node_parts_;
+    // One bit per node: the node has implicit parking (still inactive since initialisation).
+    // The same information as up_[x] == kTopImplicit, compact enough to stay in cache.
+    std::vector<uint64_t> implicit_nodes_;
     // Per part: pause sum on its path when its pending event was created. Only meaningful when the
     // part's pause count (EdgeRec::base_pauses) is not zero: a zero count means a zero sum, so the
     // array is neither initialised nor written for parts without pauses.
@@ -115,9 +139,9 @@ class PCSTCoreAlgorithm {
     std::vector<uint8_t> node_in_root_cluster_;
 
     // Deactivation times of active clusters (entries of merged clusters are stale).
-    // FIFO on equal times: simultaneous deactivations happen in creation order (cluster index
-    // order for the initial clusters), which decides which cluster survives in unrooted runs.
-    MonotoneRadixQueue<EventEntry, true> deactivations_;
+    // Simultaneous deactivations happen in cluster index order, which decides which clusters
+    // survive in unrooted runs.
+    MonotoneRadixQueue<EventEntry> deactivations_;
 
     Statistics stats_;
 

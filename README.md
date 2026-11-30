@@ -48,6 +48,17 @@ A fast C++ implementation of the Prize-Collecting Steiner Forest (PCSF) algorith
     # or installed into your environment using: pip install .
     ```
 
+### Running the Tests
+
+```bash
+make test                          # C++ tests, then the Python tests with python3
+make test PYTHON=.venv/bin/python  # Python tests with another interpreter (e.g. a virtual environment)
+```
+
+The Python tests (`tests/test_pcst_fast.py`) need NumPy, like the module itself: when the
+interpreter cannot import it, they are skipped with a warning (`REQUIRE_PYTHON_TESTS=1` turns that
+into an error).
+
 ### Importing the Package
 
 ```python
@@ -115,7 +126,9 @@ Constraints can be applied, such as requiring a specific `root` node (PCST varia
     1.  `nodes`: A 1D array (`np.int32`) containing the indices of the nodes selected for the optimal forest/tree.
     2.  `edges`: A 1D array (`np.int32`) containing the indices of the edges selected for the optimal forest/tree. These indices correspond to the rows in the input `edges` array and elements in the `costs` array.
 
-    The arrays are not guaranteed to be sorted; use `np.sort` if you need a sorted order.
+    The arrays are not guaranteed to be sorted; use `np.sort` if you need a sorted order. They hold the C++ results directly (no copy).
+
+    Events that happen at exactly the same time (typically with integer-valued inputs) are processed in a fixed order, by edge index, so the result is deterministic; it can differ from the original `pcst_fast` in such cases, which picks another, equally valid, edge (see the [NOTES](NOTES.md)).
 
 ### Raises
 

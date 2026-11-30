@@ -391,8 +391,11 @@ TEST(EndToEndTest, Medium1TestRootedGWPruning) {
         0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.88, 0.8, 0.8, 0.8, 0.8, 0.8
     };
     int root = 3;
+    // Edges 13 (3-4), 16 (3-7) and 17 (3-8) have the same cost and become tight at the same
+    // time, each joining the root to the same cluster: the tie goes to the smallest edge index
+    // (the original pcst_fast keeps 16, which depends on its heaps' internal order).
     const std::vector<int> node_result = {3, 4, 6, 7, 8};
-    const std::vector<int> edge_result = {17, 20, 21, 23};
+    const std::vector<int> edge_result = {13, 20, 21, 23};
 
     RunAlgo(edges, prizes, costs, root, 1, PruningMethod::kGW, node_result, edge_result);
 }

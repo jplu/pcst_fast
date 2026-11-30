@@ -98,7 +98,36 @@ PCSTCoreAlgorithm::~PCSTCoreAlgorithm() {}
 //
 // Events of an inactive cluster cannot be scheduled: they are parked on the cluster and pushed
 // back (delayed by the pause) when the cluster is merged into an active one.
+//
+// Simultaneous events are processed in a fixed order, independent of the order in which their
+// entries were pushed: cluster deactivations first, in cluster index order, then edge events in
+// edge part index order (MonotoneRadixQueue orders its entries by (key, id)). Parking, resuming
+// and delaying events only change when entries are pushed, so they do not affect the results
+// (up to the rounding of the floating-point sums, which can be grouped differently).
+//
+// Nodes with a zero prize (most nodes of typical inputs) deactivate at time 0, before any edge
+// event: they are created inactive, and the events of their edge parts are never queued while
+// they are inactive. Their parts are listed by node (node_parts_), and the events are pushed
+// when the node resumes, with the times they would have had. The edges between such a node and
+// a growing one get the times that their first event, which would only find the node inactive,
+// would give them (see initialize() and resume_node_parts()).
 // ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// Time of the initial event of the parts of an edge: both endpoints grow from time 0 and meet
+// halfway, unless one of them is the root (which does not grow).
+FORCE_INLINE double initial_event_time(const EdgeRec& edge, NodeId root) noexcept {
+    return (edge.endpoint[0] != root && edge.endpoint[1] != root) ? edge.cost * 0.5 : edge.cost;
+}
+
+// Edges whose initial event, between a growing node and an inactive one, is a growth event
+// (see initialize()): not a zero cost (the event is a merge) nor an infinite one (it never fires).
+FORCE_INLINE bool has_positive_finite_cost(const EdgeRec& edge) noexcept {
+    return edge.cost > 0.0 && edge.cost < std::numeric_limits<double>::infinity();
+}
+
+}  // namespace
 
 FORCE_INLINE bool PCSTCoreAlgorithm::is_current(const EventEntry& entry) noexcept {
     const uint32_t state = part_state(entry.id);
@@ -106,29 +135,55 @@ FORCE_INLINE bool PCSTCoreAlgorithm::is_current(const EventEntry& entry) noexcep
 }
 
 FORCE_INLINE void PCSTCoreAlgorithm::park(ClusterId cluster_idx, EventEntry entry) {
+    // The parts of a node with implicit parking never have a queued event while it is inactive.
+    assert(up_[cluster_idx] != ClusterHot::kTopImplicit);
     int32_t& head = cluster_cold_[cluster_idx].parked_head;
     parked_.push_back(ParkedEntry{entry, head});
     head = static_cast<int32_t>(parked_.size() - 1);
 }
 
-FORCE_INLINE void PCSTCoreAlgorithm::schedule(EdgePartId part, double time, const PathSums& sums) {
+FORCE_INLINE uint32_t PCSTCoreAlgorithm::new_version(EdgePartId part, const PathSums& sums) {
     uint32_t& state = part_state(part);
     state = (state + EdgeRec::kVersionUnit) | EdgeRec::kInHeap;
     edges_[part >> 1].base_pauses[part & 1] = sums.pauses;
     if (sums.pauses != 0) base_pause_[part] = sums.pause;
-    const EventEntry entry{time, part, state / EdgeRec::kVersionUnit};
-    if (sums.top_state == ClusterHot::kTopActive) {
-        events_.push(entry);
-    } else {
-        park(sums.top, entry);
+    return state / EdgeRec::kVersionUnit;
+}
+
+FORCE_INLINE void PCSTCoreAlgorithm::schedule(EdgePartId part, double time, const PathSums& sums) {
+    assert(sums.top_state == ClusterHot::kTopActive);
+    events_.push(EventEntry{time, part, new_version(part, sums)});
+}
+
+FORCE_INLINE void PCSTCoreAlgorithm::schedule_inactive(EdgePartId part, const PathSums& sums) {
+    const uint32_t version = new_version(part, sums);
+    // With implicit parking, resume_node_parts() finds the part when the node resumes.
+    if (sums.top_state != ClusterHot::kTopImplicit) {
+        park(sums.top, EventEntry{cluster_cold_[sums.top].active_end_time, part, version});
     }
+}
+
+// The entry's time assumed that its clusters kept growing: it is delayed by the pause (and
+// cannot be earlier than now). The pause is added to the base of the part's path sums, so that
+// it is not counted again when the entry is popped.
+FORCE_INLINE void PCSTCoreAlgorithm::resume(EventEntry entry, double pause, double event_time) {
+    entry.key = std::max(entry.key + pause, event_time);
+    if (pause > 0.0) {
+        uint32_t& base_pauses = edges_[entry.id >> 1].base_pauses[entry.id & 1];
+        double& base_pause = base_pause_[entry.id];
+        base_pause = (base_pauses != 0 ? base_pause : 0.0) + pause;
+        ++base_pauses;
+    }
+    events_.push(entry);
 }
 
 // Prefetch pipeline over the next events, in pop order (MonotoneRadixQueue::upcoming), called
 // after every pop: each event is seen at distances 15, 7, 3 and 1, and each stage uses what the
 // previous one fetched: the edge record, then the clusters of its endpoints, then their parents,
-// then their grandparents (the first steps of the event's path walks, see get_sums). Prefetching
-// only: nothing is written, and a wrong guess (a later push coming first) only costs bandwidth.
+// then their grandparents (the first steps of the event's path walks, see get_sums). For an
+// endpoint with implicit parking (most often merged by the event, see resume_node_parts), the
+// last two stages fetch its part list instead. Prefetching only: nothing is written, and a wrong
+// guess (a later push coming first) only costs bandwidth.
 FORCE_INLINE void PCSTCoreAlgorithm::prefetch_upcoming() {
     if (const EventEntry* next = events_.upcoming(15)) {
         PCST_PREFETCH(&edges_[next->id >> 1]);
@@ -147,6 +202,8 @@ FORCE_INLINE void PCSTCoreAlgorithm::prefetch_upcoming() {
             if (parent >= 0) {
                 PCST_PREFETCH(&up_[parent]);
                 PCST_PREFETCH(&clusters_[parent]);
+            } else if (parent == ClusterHot::kTopImplicit) {
+                PCST_PREFETCH(&node_parts_start_[node]);
             }
         }
     }
@@ -154,7 +211,10 @@ FORCE_INLINE void PCSTCoreAlgorithm::prefetch_upcoming() {
         const EdgeRec& edge = edges_[next->id >> 1];
         for (const NodeId node : edge.endpoint) {
             const ClusterId parent = up_[node];
-            if (parent < 0) continue;
+            if (parent < 0) {
+                if (parent == ClusterHot::kTopImplicit) PCST_PREFETCH(node_parts_.data() + node_parts_start_[node]);
+                continue;
+            }
             const ClusterId grandparent = up_[parent];
             if (grandparent >= 0) {
                 PCST_PREFETCH(&up_[grandparent]);
@@ -203,18 +263,45 @@ void PCSTCoreAlgorithm::initialize() {
     deactivations_.clear();
     base_pause_.resize(2 * num_edges);
 
+    // Zero-prize nodes deactivate at time 0, before any edge event (a deactivation wins a tie
+    // against an edge event), in index order, as long as more clusters than the target are
+    // active: they are created inactive (moat 0, deactivated at time 0), with implicit parking.
+    implicit_nodes_.assign((num_nodes + 63) / 64, 0);
+    int64_t num_active = static_cast<int64_t>(num_nodes) - (root != kInvalidNodeId ? 1 : 0);
     for (NodeId i = 0; i < static_cast<NodeId>(num_nodes); ++i) {
-        const bool active = (i != root);
+        const double prize = graph_.prizes[i];
         clusters_[i] = ClusterHot{0.0, 0.0, 0.0, 0, 0};
-        up_[i] = active ? ClusterHot::kTopActive : ClusterHot::kTopRoot;
-        cluster_cold_[i] = ClusterCold{graph_.prizes[i], 0.0, active ? -1.0 : 0.0, kInvalidClusterId, -1};
-
-        if (active) {
-            num_active_clusters_++;
-            deactivations_.push(EventEntry{graph_.prizes[i], i, 0});
+        if (i == root) {
+            up_[i] = ClusterHot::kTopRoot;
+            cluster_cold_[i] = ClusterCold{prize, 0.0, 0.0, kInvalidClusterId, -1};
+        } else if (prize == 0.0 && num_active > target_num_active_clusters_) {
+            up_[i] = ClusterHot::kTopImplicit;
+            cluster_cold_[i] = ClusterCold{prize, 0.0, 0.0, kInvalidClusterId, -1};
+            implicit_nodes_[static_cast<uint32_t>(i) >> 6] |= uint64_t{1} << (i & 63);
+            --num_active;
+            stats_.num_cluster_events++;
+        } else {
+            up_[i] = ClusterHot::kTopActive;
+            cluster_cold_[i] = ClusterCold{prize, 0.0, -1.0, kInvalidClusterId, -1};
+            deactivations_.push(EventEntry{prize, i, 0});
         }
     }
+    num_active_clusters_ = static_cast<int>(num_active);
 
+    // Edge records and initial events. The parts at implicit nodes get no queue entry: they are
+    // counted per bucket of 2^low_bits consecutive nodes, then listed by build_node_parts().
+    //
+    // An edge between a growing node and an implicit one starts with the events that its first
+    // event (at half its cost, the time at which two growing nodes would meet) would schedule:
+    // the growing side has to cover the whole cost alone, and the inactive side is re-examined
+    // as soon as it resumes (scheduled at its deactivation time, see handle_edge_event). Same
+    // event times, without that first event (up to rounding: the first event would have computed
+    // them from the moat sums at its time). resume_node_parts() does the same for the edges of
+    // a resuming node towards nodes still inactive.
+    const int node_bits = num_nodes <= 1 ? 1 : std::bit_width(static_cast<uint32_t>(num_nodes - 1));
+    const int low_bits = node_bits - std::min(node_bits, 11);
+    std::vector<uint32_t> bucket_start((size_t{1} << (node_bits - low_bits)) + 1, 0);
+    size_t num_node_parts = 0;
     constexpr uint32_t kFreshState = EdgeRec::kVersionUnit | EdgeRec::kInHeap;
     for (EdgeId e = 0; e < static_cast<EdgeId>(num_edges); ++e) {
         const NodeId u = graph_.edges[e].first;
@@ -231,18 +318,92 @@ void PCSTCoreAlgorithm::initialize() {
             edge.state[0] = edge.state[1] = EdgeRec::kDeleted;
             continue;
         }
-        const bool u_active = (u != root);
-        const bool v_active = (v != root);
-        const double key = (u_active && v_active) ? edge.cost * 0.5 : edge.cost;
-        if (u_active) {
-            events_.push(EventEntry{key, 2 * e, 1});
-            edge.state[0] = kFreshState;
-        }
-        if (v_active) {
-            events_.push(EventEntry{key, 2 * e + 1, 1});
-            edge.state[1] = kFreshState;
+        const double key = initial_event_time(edge, root);
+        const bool positive_finite_cost = has_positive_finite_cost(edge);
+        const bool node_implicit[2] = {is_implicit(u), is_implicit(v)};
+        for (int side = 0; side < 2; ++side) {
+            const NodeId node = edge.endpoint[side];
+            if (node == root) continue;  // the root does not grow: its parts never have events
+            edge.state[side] = kFreshState;
+            const NodeId other = edge.endpoint[side ^ 1];
+            if (node_implicit[side]) {
+                ++bucket_start[(static_cast<uint32_t>(node) >> low_bits) + 1];
+                ++num_node_parts;
+                if (positive_finite_cost && other != root && !node_implicit[side ^ 1]) {
+                    edge.state[side] += EdgeRec::kVersionUnit;  // scheduled at its deactivation time
+                }
+            } else {
+                const bool alone = positive_finite_cost && node_implicit[side ^ 1];
+                events_.push(EventEntry{alone ? edge.cost : key, 2 * e + side, 1});
+            }
         }
     }
+    if (num_node_parts != 0) build_node_parts(low_bits, bucket_start, num_node_parts);
+}
+
+// Lists the parts of the implicit nodes by node (node_parts_start_, node_parts_) with a counting
+// sort in two steps with sequential accesses (a direct counting sort does one random
+// read-modify-write per part, much slower once the node arrays leave the cache; the pruners
+// build their adjacency lists the same way): the parts are distributed to buckets of 2^low_bits
+// consecutive nodes (bucket_start[b + 1]: number of parts of bucket b), then each bucket, a
+// small range of nodes in cache, is counting sorted into node_parts_. The order of a node's
+// parts is irrelevant (the queue orders the events by time and part).
+void PCSTCoreAlgorithm::build_node_parts(int low_bits, std::vector<uint32_t>& bucket_start, size_t num_parts) {
+    const size_t num_nodes = graph_.prizes.size();
+    const size_t num_buckets = bucket_start.size() - 1;
+    for (size_t b = 0; b < num_buckets; ++b) {
+        bucket_start[b + 1] += bucket_start[b];
+    }
+
+    struct NodePart {
+        uint32_t node;
+        EdgePartId part;
+    };
+    LargeVector<NodePart> pairs(num_parts);
+    std::vector<uint32_t> cursor(bucket_start.begin(), bucket_start.end() - 1);
+    const EdgeId num_edges = static_cast<EdgeId>(edges_.size());
+    for (EdgeId e = 0; e < num_edges; ++e) {
+        const EdgeRec& edge = edges_[e];
+        for (int side = 0; side < 2; ++side) {
+            const NodeId node = edge.endpoint[side];
+            if ((edge.state[side] & EdgeRec::kInHeap) && is_implicit(node)) {
+                pairs[cursor[static_cast<uint32_t>(node) >> low_bits]++] = {static_cast<uint32_t>(node), 2 * e + side};
+            }
+        }
+    }
+
+    node_parts_start_.resize(num_nodes + 1);
+    node_parts_.resize(num_parts);
+    std::vector<uint32_t>& local = cursor;  // reused: per-node cursors of one bucket
+    local.assign(size_t{1} << low_bits, 0);
+    for (size_t b = 0; b < num_buckets; ++b) {
+        const size_t first_node = b << low_bits;
+        if (first_node >= num_nodes) {
+            break;
+        }
+        const size_t bucket_nodes = std::min(num_nodes - first_node, size_t{1} << low_bits);
+        const uint32_t begin = bucket_start[b];
+        const uint32_t end = bucket_start[b + 1];
+        if (begin == end) {
+            std::fill(node_parts_start_.begin() + first_node, node_parts_start_.begin() + first_node + bucket_nodes, begin);
+            continue;
+        }
+        std::fill(local.begin(), local.begin() + bucket_nodes, 0);
+        for (uint32_t k = begin; k < end; ++k) {
+            ++local[pairs[k].node - first_node];
+        }
+        uint32_t offset = begin;
+        for (size_t x = 0; x < bucket_nodes; ++x) {
+            node_parts_start_[first_node + x] = offset;
+            const uint32_t count = local[x];
+            local[x] = offset;
+            offset += count;
+        }
+        for (uint32_t k = begin; k < end; ++k) {
+            node_parts_[local[pairs[k].node - first_node]++] = pairs[k].part;
+        }
+    }
+    node_parts_start_[num_nodes] = static_cast<uint32_t>(num_parts);
 }
 
 CoreAlgorithmResult PCSTCoreAlgorithm::run() {
@@ -410,8 +571,7 @@ void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_par
 
         schedule(active_part_idx, next_event_time, active);
         if (edge.state[inactive_part_idx & 1] & EdgeRec::kInHeap) {
-            // The inactive cluster is frozen at its deactivation time (parked until it resumes).
-            schedule(inactive_part_idx, cluster_cold_[inactive.top].active_end_time, inactive);
+            schedule_inactive(inactive_part_idx, inactive);
         }
     }
 }
@@ -474,6 +634,7 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
         }
     }
     const bool new_contains_root = cluster1_root || cluster2_root;
+    const bool implicit_parking = paused_cluster != kInvalidClusterId && up_[paused_cluster] == ClusterHot::kTopImplicit;
 
     ClusterHot& cluster1 = clusters_[cluster1_idx];
     if (cluster1_active) {
@@ -510,22 +671,16 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
     cluster_child_cluster_2_[new_cluster_idx] = cluster2_idx;
 
     // The parked events of a resuming cluster are delayed by its pause and scheduled again.
-    if (paused_cluster != kInvalidClusterId) {
-        const uint32_t pause_count = pause > 0.0 ? 1 : 0;
-        for (int32_t i = cluster_cold_[paused_cluster].parked_head; i != -1;) {
-            EventEntry entry = parked_[i].entry;
+    if (implicit_parking) {
+        resume_node_parts(paused_cluster, pause, event_time);
+    } else if (paused_cluster != kInvalidClusterId) {
+        int32_t& head = cluster_cold_[paused_cluster].parked_head;
+        for (int32_t i = head; i != -1;) {
+            const EventEntry entry = parked_[i].entry;
             i = parked_[i].next;
-            if (!is_current(entry)) continue;
-            entry.key = std::max(entry.key + pause, event_time);
-            uint32_t& base_pauses = edges_[entry.id >> 1].base_pauses[entry.id & 1];
-            if (pause_count != 0) {
-                double& base_pause = base_pause_[entry.id];
-                base_pause = (base_pauses != 0 ? base_pause : 0.0) + pause;
-                base_pauses += pause_count;
-            }
-            events_.push(entry);
+            if (is_current(entry)) resume(entry, pause, event_time);
         }
-        cluster_cold_[paused_cluster].parked_head = -1;
+        head = -1;
     }
 
     ClusterHot& new_cluster = clusters_[new_cluster_idx];
@@ -546,6 +701,41 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
         new_cluster.start_or_moat = 0.0;
         new_cold.active_end_time = merge_time;
         root_cluster_ = new_cluster_idx;
+    }
+}
+
+// Same events as if they had been queued and parked one by one: the part's pending event is
+// its initial event (version 1: the node deactivated at time 0, before it could fire), or the
+// event scheduled while the node was inactive, at its deactivation time (schedule_inactive()).
+void PCSTCoreAlgorithm::resume_node_parts(NodeId node, double pause, double event_time) {
+    implicit_nodes_[static_cast<uint32_t>(node) >> 6] &= ~(uint64_t{1} << (node & 63));
+    const uint32_t begin = node_parts_start_[node];
+    const uint32_t end = node_parts_start_[node + 1];
+    const EdgePartId* const parts = node_parts_.data();
+    const double inactive_time = cluster_cold_[node].active_end_time;
+    constexpr uint32_t kAhead = 8;
+    for (uint32_t k = begin; k < end && k < begin + kAhead; ++k) PCST_PREFETCH(&edges_[parts[k] >> 1]);
+    for (uint32_t k = begin; k < end; ++k) {
+        if (k + kAhead < end) PCST_PREFETCH(&edges_[parts[k + kAhead] >> 1]);
+        const EdgePartId part = parts[k];
+        EdgeRec& edge = edges_[part >> 1];
+        const uint32_t state = edge.state[part & 1];
+        if (!(state & EdgeRec::kInHeap)) continue;  // deleted
+        const uint32_t version = state / EdgeRec::kVersionUnit;
+        double key = inactive_time;
+        if (version == 1) {
+            // The initial event. If the other endpoint is still inactive since time 0, that event
+            // would only find it inactive: as in initialize(), this side covers the whole cost,
+            // and the other side is re-examined as soon as it resumes.
+            const int other_side = (part & 1) ^ 1;
+            if (has_positive_finite_cost(edge) && is_implicit(edge.endpoint[other_side])) {
+                key = edge.cost;
+                edge.state[other_side] += EdgeRec::kVersionUnit;  // scheduled at its deactivation time
+            } else {
+                key = initial_event_time(edge, graph_.root);
+            }
+        }
+        resume(EventEntry{key, part, version}, pause, event_time);
     }
 }
 
@@ -622,6 +812,9 @@ void PCSTCoreAlgorithm::release_working_memory() {
     release(edges_);
     release(edge_inactive_merge_event_ids_);
     release(parked_);
+    release(node_parts_start_);
+    release(node_parts_);
+    release(implicit_nodes_);
     release(base_pause_);
     release(node_in_root_cluster_);
     release(cluster_queue_);
