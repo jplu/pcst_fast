@@ -90,7 +90,9 @@ PCSTCoreAlgorithm::~PCSTCoreAlgorithm() {}
 // under the assumption that its clusters keep growing. Two things can invalidate that time:
 //
 //  * a newer event for the same edge part (decrease-key): entries carry the part's version and
-//    stale ones are skipped when popped;
+//    stale ones are skipped when popped. When both parts of an edge get events at the same time,
+//    only the first part's entry is queued and carries the second one (twin entries, see
+//    EventEntry), which would otherwise always be popped stale;
 //  * a pause: while a cluster is inactive its parts do not progress, and the events of its parts
 //    are delayed by the time it spent inactive once it is merged back into an active cluster.
 //    Pauses are recorded on the merge tree (like moats) and accumulated with the same path
@@ -131,7 +133,7 @@ FORCE_INLINE bool has_positive_finite_cost(const EdgeRec& edge) noexcept {
 
 FORCE_INLINE bool PCSTCoreAlgorithm::is_current(const EventEntry& entry) noexcept {
     const uint32_t state = part_state(entry.id);
-    return (state & EdgeRec::kInHeap) && state / EdgeRec::kVersionUnit == entry.version;
+    return (state & EdgeRec::kInHeap) && state / EdgeRec::kVersionUnit == (entry.version & ~EventEntry::kCarriesTwin);
 }
 
 FORCE_INLINE void PCSTCoreAlgorithm::park(ClusterId cluster_idx, EventEntry entry) {
@@ -144,7 +146,7 @@ FORCE_INLINE void PCSTCoreAlgorithm::park(ClusterId cluster_idx, EventEntry entr
 
 FORCE_INLINE uint32_t PCSTCoreAlgorithm::new_version(EdgePartId part, const PathSums& sums) {
     uint32_t& state = part_state(part);
-    state = (state + EdgeRec::kVersionUnit) | EdgeRec::kInHeap;
+    state = ((state + EdgeRec::kVersionUnit) | EdgeRec::kInHeap) & ~EdgeRec::kTwin;
     edges_[part >> 1].base_pauses[part & 1] = sums.pauses;
     if (sums.pauses != 0) base_pause_[part] = sums.pause;
     return state / EdgeRec::kVersionUnit;
@@ -153,6 +155,23 @@ FORCE_INLINE uint32_t PCSTCoreAlgorithm::new_version(EdgePartId part, const Path
 FORCE_INLINE void PCSTCoreAlgorithm::schedule(EdgePartId part, double time, const PathSums& sums) {
     assert(sums.top_state == ClusterHot::kTopActive);
     events_.push(EventEntry{time, part, new_version(part, sums)});
+}
+
+FORCE_INLINE void PCSTCoreAlgorithm::schedule_both(EdgeId edge, double time, const PathSums& sums0, const PathSums& sums1) {
+    assert(sums0.top_state == ClusterHot::kTopActive && sums1.top_state == ClusterHot::kTopActive);
+    const uint32_t version = new_version(2 * edge, sums0);
+    new_version(2 * edge + 1, sums1);
+    edges_[edge].state[1] |= EdgeRec::kTwin;
+    events_.push(EventEntry{time, 2 * edge, version | EventEntry::kCarriesTwin});
+}
+
+FORCE_INLINE void PCSTCoreAlgorithm::release_twin(EdgePartId part, double key) {
+    uint32_t& twin_state = part_state(part + 1);
+    if (twin_state & EdgeRec::kTwin) {
+        assert(twin_state & EdgeRec::kInHeap);
+        twin_state &= ~EdgeRec::kTwin;
+        events_.push(EventEntry{key, part + 1, twin_state / EdgeRec::kVersionUnit});
+    }
 }
 
 FORCE_INLINE void PCSTCoreAlgorithm::schedule_inactive(EdgePartId part, const PathSums& sums) {
@@ -332,9 +351,13 @@ void PCSTCoreAlgorithm::initialize() {
                 if (positive_finite_cost && other != root && !node_implicit[side ^ 1]) {
                     edge.state[side] += EdgeRec::kVersionUnit;  // scheduled at its deactivation time
                 }
+            } else if (side == 1 && edge.state[0] == kFreshState && !node_implicit[0]) {
+                // Both parts start with the same event: the first part's entry carries it.
+                edge.state[1] |= EdgeRec::kTwin;
             } else {
                 const bool alone = positive_finite_cost && node_implicit[side ^ 1];
-                events_.push(EventEntry{alone ? edge.cost : key, 2 * e + side, 1});
+                const bool both = side == 0 && !node_implicit[1] && v != root;
+                events_.push(EventEntry{alone ? edge.cost : key, 2 * e + side, both ? 1 | EventEntry::kCarriesTwin : 1});
             }
         }
     }
@@ -427,11 +450,17 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
             EventEntry entry = events_.pop();
             prefetch_upcoming();
 
+            // Entries that are not processed below give the twin they carry its own entry.
+            const bool carries_twin = (entry.version & EventEntry::kCarriesTwin) != 0;
+            entry.version &= ~EventEntry::kCarriesTwin;
+
             if (!is_current(entry)) {
+                if (carries_twin) release_twin(entry.id, entry.key);
                 continue;  // superseded by a newer event of the part, or the part was deleted
             }
             const NodeId endpoint = edges_[entry.id >> 1].endpoint[entry.id & 1];
             if (has_root && node_in_root_cluster_[endpoint]) {
+                if (carries_twin) release_twin(entry.id, entry.key);
                 continue;  // the root cluster never grows again: this event can never fire
             }
             current_time_ = edge_event_time;
@@ -441,9 +470,13 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
             const bool top_active = current.top_state == ClusterHot::kTopActive;
             if (current.top_state == ClusterHot::kTopRoot) {
                 node_in_root_cluster_[endpoint] = 1;  // skip this node's next events early
+                if (carries_twin) release_twin(entry.id, entry.key);
                 continue;
             }
             uint32_t& base_pauses = edges_[entry.id >> 1].base_pauses[entry.id & 1];
+            if (carries_twin && (current.pauses != base_pauses || !top_active)) {
+                release_twin(entry.id, entry.key);
+            }
             if (current.pauses != base_pauses) {
                 // Clusters on the part's path paused since the entry was created: delay it.
                 const double base_pause = base_pauses != 0 ? base_pause_[entry.id] : 0.0;
@@ -461,7 +494,13 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
 
             part_state(entry.id) &= ~EdgeRec::kInHeap;
             stats_.total_num_edge_events++;
+#ifndef NDEBUG
+            const uint32_t twin_state_before = carries_twin ? part_state(entry.id + 1) : 0;
+#endif
             handle_edge_event(edge_event_time, entry.id, current);
+            // Processing the event gave the twin a new event or deleted it (see EventEntry).
+            assert(!carries_twin || (part_state(entry.id + 1) & EdgeRec::kDeleted) ||
+                   part_state(entry.id + 1) / EdgeRec::kVersionUnit != twin_state_before / EdgeRec::kVersionUnit);
         } else {
             const EventEntry entry = deactivations_.pop();
             if (!is_active(entry.id)) {
@@ -506,7 +545,7 @@ void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_par
 
     // Deleting a part also cancels its pending event.
     auto delete_part = [&edge](int side) {
-        edge.state[side] = (edge.state[side] | EdgeRec::kDeleted) & ~EdgeRec::kInHeap;
+        edge.state[side] = (edge.state[side] | EdgeRec::kDeleted) & ~(EdgeRec::kInHeap | EdgeRec::kTwin);
     };
 
     const double current_edge_cost = edge.cost;
@@ -557,9 +596,10 @@ void PCSTCoreAlgorithm::handle_edge_event(double event_time, EdgePartId edge_par
         stats_.num_active_active_edge_growth_events++;
 
         const double time_to_meet = next_event_time;
-        schedule(edge_part_index, time_to_meet, current);
         if (edge.state[other_side] & EdgeRec::kInHeap) {
-            schedule(other_edge_part_index, time_to_meet, other);
+            schedule_both(edge_index, time_to_meet, current_side == 0 ? current : other, current_side == 0 ? other : current);
+        } else {
+            schedule(edge_part_index, time_to_meet, current);
         }
     } else {
         stats_.num_active_inactive_edge_growth_events++;

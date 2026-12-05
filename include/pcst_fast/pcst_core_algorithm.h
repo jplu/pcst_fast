@@ -81,6 +81,11 @@ class PCSTCoreAlgorithm {
     // New pending event for a part of an inactive cluster: frozen at the cluster's deactivation
     // time, parked on the cluster until it resumes.
     FORCE_INLINE void schedule_inactive(EdgePartId part, const PathSums& sums);
+    // Queues one entry for both parts of `edge` at `time` (see EventEntry: twin entries).
+    FORCE_INLINE void schedule_both(EdgeId edge, double time, const PathSums& sums0, const PathSums& sums1);
+    // The twin carried by a popped entry of `part` (first part of its edge) is not consumed by
+    // processing that entry: pushes the twin's own entry, at `key`.
+    FORCE_INLINE void release_twin(EdgePartId part, double key);
     FORCE_INLINE void park(ClusterId cluster_idx, EventEntry entry);
     FORCE_INLINE bool is_current(const EventEntry& entry) noexcept;
     // Pushes back a pending event of a cluster that resumes growing after a pause.

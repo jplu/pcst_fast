@@ -15,6 +15,7 @@ pcst_fast.so
 pcst_fast.so.dSYM
 .cache
 __pycache__
+*.so
 
 
 # Byte-compiled / optimized / DLL files
@@ -102,6 +103,10 @@ celerybeat-schedule
 
 # virtualenv
 venv/
+.venv/
+
+# Benchmark builds and results (benchmark/run.sh)
+benchmark/work/
 ENV/
 
 # Spyder project settings
