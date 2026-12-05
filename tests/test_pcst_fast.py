@@ -6,6 +6,7 @@ test_python``); by hand, with the module importable:
     python -m unittest discover -s tests
 """
 import gc
+import logging
 import unittest
 
 import numpy as np
@@ -110,6 +111,101 @@ class OutputArrayTest(unittest.TestCase):
         self.assertEqual(edges.dtype, np.int32)
         self.assertEqual(edges.shape, (0,))
         self.assertEqual(nodes.dtype, np.int32)
+
+
+class LoggerTest(unittest.TestCase):
+    """Messages can go to a Python logger instead of the C-level stderr."""
+
+    def test_messages_go_to_the_logger(self):
+        logger = logging.getLogger("pcst_fast.test.info")
+        logger.setLevel(logging.INFO)
+        with self.assertLogs(logger, level=logging.INFO) as captured:
+            nodes, edges = pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "strong", logger=logger)
+        messages = [record.getMessage() for record in captured.records]
+        self.assertIn("Applying StrongPruning strategy.", messages)
+        self.assertTrue(any(m.startswith("Pruning finished.") for m in messages))
+        self.assertEqual({record.levelno for record in captured.records}, {logging.INFO})
+        ref_nodes, ref_edges = pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "strong")
+        npt.assert_array_equal(nodes, ref_nodes)
+        npt.assert_array_equal(edges, ref_edges)
+
+    def test_only_enabled_levels_are_sent(self):
+        # (assertLogs sets the logger's level itself: a handler records what the logger lets through.)
+        class Records(logging.Handler):
+            def __init__(self):
+                super().__init__(level=logging.NOTSET)
+                self.levels = []
+
+            def emit(self, record):
+                self.levels.append(record.levelno)
+
+        logger = logging.getLogger("pcst_fast.test.levels")
+        logger.propagate = False
+        handler = Records()
+        logger.addHandler(handler)
+        try:
+            for level, expected in ((logging.DEBUG, {logging.DEBUG, logging.INFO}),
+                                    (logging.INFO, {logging.INFO}),
+                                    (logging.WARNING, set())):
+                with self.subTest(level=logging.getLevelName(level)):
+                    handler.levels.clear()
+                    logger.setLevel(level)
+                    pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "simple", logger=logger)
+                    self.assertEqual(set(handler.levels), expected)
+        finally:
+            logger.removeHandler(handler)
+
+    def test_errors_are_logged_before_the_exception(self):
+        logger = logging.getLogger("pcst_fast.test.error")
+        logger.setLevel(logging.ERROR)
+        with self.assertLogs(logger, level=logging.ERROR) as captured, self.assertRaises(ValueError):
+            pcst_fast.pcst_fast([[0, 1]], [1.0, -1.0], [1.0], -1, 1, "none", logger=logger)
+        self.assertIn("negative", captured.records[0].getMessage())
+
+    def test_logger_exception_is_raised_after_the_call(self):
+        class FailingLogger:
+            def isEnabledFor(self, level):
+                return True
+
+            def log(self, level, message):
+                raise KeyError("logger failure")
+
+        with self.assertRaises(KeyError):
+            pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "gw", logger=FailingLogger())
+
+    def test_invalid_logger_rejected(self):
+        with self.assertRaises(TypeError):
+            pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "gw", logger="stderr")
+
+
+class StatisticsTest(unittest.TestCase):
+
+    def test_statistics_returned_on_request(self):
+        result = pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "none", return_statistics=True)
+        self.assertEqual(len(result), 3)
+        nodes, edges, stats = result
+        self.assertIsInstance(stats, dict)
+        for name in ("total_num_edge_events", "total_num_merge_events", "num_cluster_events",
+                     "num_stale_entries", "num_twin_events", "num_implicit_nodes"):
+            self.assertIn(name, stats)
+        self.assertTrue(all(isinstance(value, int) and value >= 0 for value in stats.values()))
+        # Without pruning, the edges are the phase-1 edges: one per merge.
+        self.assertEqual(stats["total_num_merge_events"], len(edges))
+        self.assertEqual(stats["num_active_active_merge_events"] + stats["num_active_inactive_merge_events"],
+                         stats["total_num_merge_events"])
+
+    def test_zero_prize_nodes_are_counted(self):
+        _, _, stats = pcst_fast.pcst_fast([[0, 1], [1, 2]], [5.0, 0.0, 5.0], [1.0, 1.0], -1, 1, "gw",
+                                          return_statistics=True)
+        self.assertEqual(stats["num_implicit_nodes"], 1)
+        self.assertEqual(stats["num_resumed_implicit_nodes"], 1)
+
+    def test_default_returns_two_arrays(self):
+        self.assertEqual(len(pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "none")), 2)
+
+    def test_new_options_are_keyword_only(self):
+        with self.assertRaises(TypeError):
+            pcst_fast.pcst_fast(EDGES, PRIZES, COSTS, -1, 1, "none", 0, None)
 
 
 if __name__ == "__main__":

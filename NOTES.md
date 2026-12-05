@@ -17,7 +17,11 @@ remains to be done.
 4.  **Error handling:** invalid inputs raise `std::invalid_argument` / `std::out_of_range`, mapped
     by pybind11 to `ValueError` / `IndexError` (no process-wide exception translator).
 5.  **Logging:** `Logger` with levels `FATAL` to `TRACE`, created by the Python binding; messages
-    are only formatted when their level is enabled.
+    are only formatted when their level is enabled. The binding writes them to the C-level stderr
+    (`StderrLogger`, `verbosity_level`), or forwards them to a Python `logging.Logger` (`logger=`):
+    its enabled levels are read once per call, the GIL is taken for each message (a handful per
+    call, none in the loops), and an exception raised by the logger is kept and raised once the
+    computation is done (it cannot cross the C++ code).
 6.  **C++23**, layout `include/`, `src/`, `tests/`, `bindings/`.
 7.  **Build:** no `-ffast-math` (it breaks the handling of infinite prizes) and
     `-ffp-contract=off` (no fused multiply-add: results do not depend on the compiler or the CPU).
@@ -26,7 +30,9 @@ remains to be done.
 8.  **Python binding:** edges may be int32 arrays (used without copy), int64 arrays or nested
     lists; prizes and costs are float64. The GIL is released during the computation. The result
     arrays take over the buffers of the C++ results (no copy: a capsule frees them with the
-    array).
+    array). `return_statistics=True` also returns the core's `Statistics` as a dict
+    (`Statistics::for_each` lists the counters, so the binding does not repeat them). `logger` and
+    `return_statistics` are keyword-only: the positional signature is the original's.
 
 ## **Behaviour compared to the original package**
 
@@ -124,6 +130,15 @@ outputs do not depend on them (up to rounding, Behaviour 6).
     the end of `run()` (it slowed down the pruners' allocations while the binding prunes).
 *   The core records each phase-1 edge's endpoints, cost and inactive-merge event
     (`CoreAlgorithmResult::phase1_edge_data`), so the pruners read them sequentially.
+*   **Statistics** (`CoreAlgorithmResult::statistics`, also returned to Python): the processed
+    events, counted as in the original, and the work of this event scheme on top of them or
+    avoided by it: stale entries, entries dropped in the root cluster, parked, delayed and resumed
+    events, twin events and the twins released with their own entry, implicit nodes and parts,
+    resumed implicit nodes and skipped initial events. On the 1M-node grid (unrooted): 0.72 M stale
+    entries, 0.56 M twin events of which 26 k released, 2.8 M implicit parts, 1.8 M skipped initial
+    events. The increments sit in branches already taken (initialisation: local counters): no
+    measurable cost (two interleaved A/B runs of 6 and 8 rounds on the 1M-node grid: same minimum
+    core time, medians within the ±5% noise of the VM).
 
 ### Pruners
 
@@ -141,13 +156,41 @@ outputs do not depend on them (up to rounding, Behaviour 6).
 *   **GW pruner:** no floating-point arithmetic, so its output only depends on sets (deleted nodes,
     necessary clusters). Necessity flags in a bitmap; the merge-tree walks read
     `cluster_merged_into` directly; its own neighbour lists (node ids only, built on the first
-    deletion); two-stage prefetching in the reverse loop over the phase-1 edges.
+    deletion); two-stage prefetching in the reverse loop over the phase-1 edges. The kept edges
+    are returned in the order of that loop (reverse phase-1 order), as in the original (an earlier
+    version reversed them back into phase-1 order: same sets, other order).
 
 ### Tests
 
 *   Unit tests for the core, the event queue (`radix_queue_test`), each pruner (including GW with
     hand-built merge histories), end-to-end tests with hand-checked subgraphs, a performance test,
-    Python tests (`tests/test_pcst_fast.py`).
+    Python tests (`tests/test_pcst_fast.py`, including the Python logger and the statistics).
+*   **Reference implementation:** the original package (`25ab31a`), copied unmodified into
+    `tests/reference/original/` (same MIT license) and compiled into the tests that need it
+    (`tests/reference/original_pcst.cc`, its namespace renamed by a macro: it is also
+    `cluster_approx`).
+*   **Differential test** (`tests/differential_test.cc`, ~10 s): on 2,000 random real-valued
+    instances (grids, trees with extra edges, sparse graphs, caterpillars, shuffled edges, up to
+    3,000 nodes, 50 to 95% zero prizes in two thirds of them, rooted and unrooted with 1 to 3
+    clusters), the outputs of the four pruners must be exactly the original's, in the same order,
+    with the same merges. `PCST_DIFF_COUNT` / `PCST_DIFF_FIRST` run
+    other ranges (23,000 instances: no difference).
+*   **Event scheme** (`CoreEventSchemeTest` in `pcst_core_algorithm_test`): one small instance per
+    mechanism, with its event times in the comments, where the mechanism decides the result:
+    queued entries delayed by a pause, parked events resumed (delayed) when their cluster is
+    merged, implicit parking (resumed or never reached), twin entries, events dropped in the root
+    cluster. Each checks the phase-1 edges in order, the statistics that show the mechanism was
+    used, and the outputs of the original; plus 400 small instances where clusters pause and
+    resume many times. Counting a pause twice, never releasing twins, or a wrong time for the
+    skipped initial events make them fail (a too short delay does not: an event examined too
+    early is only rescheduled).
+*   **Merge history contract** (`tests/merge_history_check.h`): what `GWPruner` expects of the
+    core's merge history (merge tree created by the phase-1 edges in order, inactive-merge events
+    naming the merged clusters and the edge's endpoints in them, no event for merges into the root
+    cluster, good nodes as whole final clusters). The golden corpus checks it on the 20,000
+    histories the core produces; the GW unit tests check their hand-built histories with it (so
+    they are histories the core can produce), and one GW test prunes a history produced by the
+    core.
 *   **Python tests** are part of `make test` (`make test_python`): standard `unittest` (pytest
     collects them too), run against the module built for `$(PYTHON)` (`make test
     PYTHON=.venv/bin/python` for a virtual environment). They need numpy, like the module: without
@@ -160,7 +203,7 @@ outputs do not depend on them (up to rounding, Behaviour 6).
     *   `OutputsAreValidSubgraphs` checks properties of any correct implementation: valid forests,
         no duplicates, the root kept, none ⊇ simple ⊇ {gw, strong}, and on each tree of the simple
         forest a connected GW subtree and a non-empty connected strong subtree worth at least as
-        much as the whole tree and as the GW subtree.
+        much as the whole tree and as the GW subtree; and the merge history contract.
     *   `OutputsMatchReference` compares the exact outputs of the four pruners (order included)
         with `tests/data/golden_corpus.txt`. After a deliberate change of behaviour, once the
         validity test passes, regenerate it with `PCST_GOLDEN_UPDATE=1 ./bin/golden_corpus_test`
@@ -213,70 +256,37 @@ separately from the timings (`ru_maxrss`). It includes the input graph and, in P
 interpreter and numpy: about 49 MB (160k nodes) and 126 MB (1M nodes) before the call, the same for
 both versions.
 
-On the 1M-node grid the core takes ~90% of the time (unrooted: core ~1.9 s, of which ~0.2 s of
-initialisation; strong pruning ~0.2 s, GW pruning ~0.15 s).
+On the 1M-node grid the core takes ~90% of the time (unrooted: core ~1.9 s; strong pruning
+~0.2 s, GW pruning ~0.15 s). The core spends ~0.2 s in initialisation and ~1.6 s in its main
+loop, which pops 3.1 M edge-queue entries: 2.4 M edge events (0.97 M merges, 0.93 M edges found
+inside a single cluster, 0.46 M growth events) and 0.72 M stale entries (see Already Tried),
+plus 0.25 M deactivations (0.21 M of merged clusters); 2 M events are pushed when zero-prize
+nodes resume. Every edge being examined at least once, the event count is close to the minimum
+of this scheme: most of the remaining time is the latency of the path walks (two per edge event)
+and of the queue.
 
-Beyond these grids, a differential test against the original package on 23,000 random
-real-valued instances (grids, trees with extra edges, sparse graphs and caterpillars with up to
-3,000 nodes and shuffled edges; in two thirds of them 50 to 95% of the prizes are zero; rooted
-and unrooted with 1 to 3 clusters) found no difference in the outputs of any pruner.
+Beyond these grids, the differential test (see Tests) compares the outputs with the original's on
+random real-valued instances: 2,000 in the test suite, and no difference on 23,000 either (order
+of the outputs included).
 
 ## **Remaining Improvements**
 
-What remains to be done, by theme. What has already been measured without gain is listed
-separately below (Already Tried), so that it is not retried.
+What remains to be done. What has already been measured without gain is listed separately below
+(Already Tried), so that it is not retried.
 
-**I. Performance**
-
-Where the time goes (1M-node grid, unrooted): ~0.2 s of initialisation and ~1.6 s of main loop,
-which pops 3.1 M edge-queue entries: 2.4 M edge events (0.97 M merges, 0.93 M edges found inside a
-single cluster, 0.46 M growth events) and 0.72 M stale entries, plus 0.25 M deactivations (0.21 M
-of merged clusters); 2 M events are pushed when zero-prize nodes resume. Every edge being examined
-at least once, the event count is close to the minimum of this scheme: most of the remaining time
-is the latency of the path walks (two per edge event) and of the queue.
-
-1.  **Remaining stale entries** (0.72 M pops; peak queue 1.27 M entries of 16 bytes, so also a
-    memory cost): mostly (0.63 M) parts deleted by an event of the other part that was not
-    scheduled at the same time (active-inactive growth, initial events towards zero-prize nodes,
-    resumed events), so twin entries do not cover them. Removing them from the queue costs more
-    than it saves (Already Tried): the remedy left is to not create them, by recognising at
-    scheduling time an entry that can only end stale. The possible gain has not been bounded
-    since twin entries (the oracle bound was ~0.22 s before them, for all the stale entries).
-2.  **Implicit parking for positive-prize nodes:** nodes that deactivate alone before their first
-    events still park them one by one when they are popped; extending implicit parking to them
-    needs the part lists of all nodes (memory and build time to weigh against the gain).
-
-**II. Memory**
-
-1.  The strong pruner's adjacency holds 16-byte entries (neighbour and cost); working directly on
-    the edge list would save memory at the cost of algorithmic complexity.
-
-**III. Design & Testing**
-
-1.  `GWPruner` depends on the core's merge history (`cluster_merged_into`,
-    `inactive_merge_events`); its unit tests use hand-built histories, the other cases are covered
-    end to end and by the golden corpus.
-2.  The pause bookkeeping, the implicit parking and the twin entries of the core have no direct
-    unit test (they are covered end to end, by the golden corpus and by its assertions in debug
-    builds).
-3.  The statistics count the events actually processed, neither the stale entries nor the events
-    that implicit parking and twin entries avoid.
-
-**IV. Correctness & Robustness**
-
-1.  That the outputs are the original's on real-valued inputs (Behaviour 1) is only checked by
-    the benchmark and a one-off differential test (23,000 random instances), not by the test
-    suite: it needs the original package (`25ab31a`).
-
-**V. Usability**
-
-1.  Allow passing a Python logger instead of the C-level `StderrLogger`.
-2.  Expose `Statistics` to Python.
+Nothing at the moment.
 
 ## **Already Tried**
 
 Measured without gain (or with a loss) on the 1M-node grid, not worth retrying:
 
+*   **Smaller strong-pruner adjacency** (16-byte entries, neighbour and cost): the strong pruner
+    never sets the peak memory of a call. Peak resident memory (1M-node grid, VmHWM reset
+    between phases): core 465 MB unrooted / 419 MB rooted, strong pruning 263 / 224 MB (GW:
+    211 / 176 MB), for 0.97 M / 0.74 M phase-1 edges, i.e. ~31 MB of adjacency plus ~31 MB of
+    transient records. 8-byte entries (neighbour and edge index, the cost read from the edge
+    list) would save ~15-30 MB during pruning only, without changing the peak, at the cost of one
+    more dependent random read per visited node.
 *   **Event queue structure:** per-cluster pairing heaps or array heaps; bulk-reserving the queues
     at initialisation; other run sizes (64 is best); sorting groups of equal keys by id with
     `std::sort` instead of radix passes (core ~20% slower on integer inputs).
@@ -288,6 +298,43 @@ Measured without gain (or with a loss) on the 1M-node grid, not worth retrying:
     entries could save, in time and memory. Dropping the entries of dead parts when the queue
     redistributes or sorts them (1-bit-per-part live bitmap, in cache), with or without twin
     entries: within noise, no memory gain.
+*   **Not creating the remaining stale entries** (0.72 M pops on the 1M-node grid, unrooted).
+    Nearly all of them (0.59 M of the 0.63 M parts deleted by the other part's event, and 0.09 M
+    superseded ones) are *alone events*: the event of a growing node towards a zero-prize node
+    still inactive, at the edge's cost (initial events, or the events of a resuming node). Such an
+    event only matters if it is the first to reach the inactive node: once that node resumes, its
+    own events reschedule or delete the parts of all its other edges. An oracle that does not
+    push exactly the alone events that end stale (outputs unchanged) bounds the gain at
+    0.07-0.15 s of the main loop (core -4 to -8%, more in rooted runs) and ~20 MB; no way of
+    recognising them at scheduling time comes close to that bound:
+    *   **Deferred alone events:** per zero-prize node still inactive, only the smallest alone
+        event towards it is queued (its guard); the others are marked deferred, without entries
+        (their time, cost + pause sum, can be recomputed). When the guard is not processed, or
+        processed without merging the node, the next smallest becomes the guard (after a guard
+        dropped in the root cluster, all get their entries). When the node resumes, each deferred
+        event is carried by the resumed event of the other part of its edge, which comes out
+        first and always reschedules or deletes it (like a twin, with another key), or gets its
+        entry if it would come out first. Exact (golden corpus unchanged): stale pops 0.72 M ->
+        0.24 M (unrooted) and 0.60 M -> 0.16 M (rooted), peak memory 20-28 MB lower, but core time
+        unchanged unrooted and 2-5% higher rooted. Choosing the guards at initialisation costs
+        ~40 ms (16-byte pairs in build_node_parts, a branch per part; choosing them in the edge
+        loop instead: +45 ms), and in the main loop the guard replacements (scans of the node's
+        parts, chains of dependent misses: 0.18 M in rooted runs, where many guards are dropped in
+        the root cluster), the guard lookups of resuming nodes and the pushes landing inside the
+        sorted run cost about what the stale entries did (sampling profile: 6% above the oracle
+        unrooted, 9% rooted). Neither a second prefetch stage in resume_node_parts nor prefetching
+        the edges of an implicit endpoint's parts right after the pop changes that.
+    *   **Not prefetching for stale entries:** skipping, in prefetch_upcoming, the upcoming
+        entries that are already stale (their edge record is loaded at distance 15): no gain, so
+        the cost of a stale entry is not its prefetches.
+*   **Implicit parking for positive-prize nodes** (bounded, not implemented): a node that
+    deactivates alone while all its parts still have their initial event (version 1) could switch
+    to implicit parking: its queued initial entries are dropped instead of parked when popped, and
+    when it resumes an initial entry (key, part) has been popped iff it is smaller than the current
+    event's (key, part). The part lists of all nodes only cost ~3-4 ms of initialisation and ~5 MB,
+    but the parking it saves concerns 33 k (unrooted) / 40 k (rooted) events, ~1% of the pops, from
+    19 k eligible deactivations: at most ~10 ms, minus an eligibility check at each singleton
+    deactivation, so at most ~0.3%, not measurable, for a new cluster state and resume path.
 *   **Parked events:** blocks of parked entries per cluster; resuming parked entries in two
     passes.
 *   **Memory layout:** storing edges sorted by endpoint; a 64-byte `EdgeRec`; huge pages for the

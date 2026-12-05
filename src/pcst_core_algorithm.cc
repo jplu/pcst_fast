@@ -139,6 +139,7 @@ FORCE_INLINE bool PCSTCoreAlgorithm::is_current(const EventEntry& entry) noexcep
 FORCE_INLINE void PCSTCoreAlgorithm::park(ClusterId cluster_idx, EventEntry entry) {
     // The parts of a node with implicit parking never have a queued event while it is inactive.
     assert(up_[cluster_idx] != ClusterHot::kTopImplicit);
+    stats_.num_parked_events++;
     int32_t& head = cluster_cold_[cluster_idx].parked_head;
     parked_.push_back(ParkedEntry{entry, head});
     head = static_cast<int32_t>(parked_.size() - 1);
@@ -162,6 +163,7 @@ FORCE_INLINE void PCSTCoreAlgorithm::schedule_both(EdgeId edge, double time, con
     const uint32_t version = new_version(2 * edge, sums0);
     new_version(2 * edge + 1, sums1);
     edges_[edge].state[1] |= EdgeRec::kTwin;
+    stats_.num_twin_events++;
     events_.push(EventEntry{time, 2 * edge, version | EventEntry::kCarriesTwin});
 }
 
@@ -170,6 +172,7 @@ FORCE_INLINE void PCSTCoreAlgorithm::release_twin(EdgePartId part, double key) {
     if (twin_state & EdgeRec::kTwin) {
         assert(twin_state & EdgeRec::kInHeap);
         twin_state &= ~EdgeRec::kTwin;
+        stats_.num_released_twins++;
         events_.push(EventEntry{key, part + 1, twin_state / EdgeRec::kVersionUnit});
     }
 }
@@ -187,6 +190,7 @@ FORCE_INLINE void PCSTCoreAlgorithm::schedule_inactive(EdgePartId part, const Pa
 // it is not counted again when the entry is popped.
 FORCE_INLINE void PCSTCoreAlgorithm::resume(EventEntry entry, double pause, double event_time) {
     entry.key = std::max(entry.key + pause, event_time);
+    stats_.num_resumed_events++;
     if (pause > 0.0) {
         uint32_t& base_pauses = edges_[entry.id >> 1].base_pauses[entry.id & 1];
         double& base_pause = base_pause_[entry.id];
@@ -299,6 +303,7 @@ void PCSTCoreAlgorithm::initialize() {
             implicit_nodes_[static_cast<uint32_t>(i) >> 6] |= uint64_t{1} << (i & 63);
             --num_active;
             stats_.num_cluster_events++;
+            stats_.num_implicit_nodes++;
         } else {
             up_[i] = ClusterHot::kTopActive;
             cluster_cold_[i] = ClusterCold{prize, 0.0, -1.0, kInvalidClusterId, -1};
@@ -321,6 +326,8 @@ void PCSTCoreAlgorithm::initialize() {
     const int low_bits = node_bits - std::min(node_bits, 11);
     std::vector<uint32_t> bucket_start((size_t{1} << (node_bits - low_bits)) + 1, 0);
     size_t num_node_parts = 0;
+    int64_t num_twins = 0;
+    int64_t num_skipped = 0;
     constexpr uint32_t kFreshState = EdgeRec::kVersionUnit | EdgeRec::kInHeap;
     for (EdgeId e = 0; e < static_cast<EdgeId>(num_edges); ++e) {
         const NodeId u = graph_.edges[e].first;
@@ -350,10 +357,12 @@ void PCSTCoreAlgorithm::initialize() {
                 ++num_node_parts;
                 if (positive_finite_cost && other != root && !node_implicit[side ^ 1]) {
                     edge.state[side] += EdgeRec::kVersionUnit;  // scheduled at its deactivation time
+                    ++num_skipped;
                 }
             } else if (side == 1 && edge.state[0] == kFreshState && !node_implicit[0]) {
                 // Both parts start with the same event: the first part's entry carries it.
                 edge.state[1] |= EdgeRec::kTwin;
+                ++num_twins;
             } else {
                 const bool alone = positive_finite_cost && node_implicit[side ^ 1];
                 const bool both = side == 0 && !node_implicit[1] && v != root;
@@ -361,6 +370,9 @@ void PCSTCoreAlgorithm::initialize() {
             }
         }
     }
+    stats_.num_twin_events += num_twins;
+    stats_.num_skipped_initial_events += num_skipped;
+    stats_.num_implicit_parts += static_cast<int64_t>(num_node_parts);
     if (num_node_parts != 0) build_node_parts(low_bits, bucket_start, num_node_parts);
 }
 
@@ -455,11 +467,13 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
             entry.version &= ~EventEntry::kCarriesTwin;
 
             if (!is_current(entry)) {
+                stats_.num_stale_entries++;
                 if (carries_twin) release_twin(entry.id, entry.key);
                 continue;  // superseded by a newer event of the part, or the part was deleted
             }
             const NodeId endpoint = edges_[entry.id >> 1].endpoint[entry.id & 1];
             if (has_root && node_in_root_cluster_[endpoint]) {
+                stats_.num_root_dropped_entries++;
                 if (carries_twin) release_twin(entry.id, entry.key);
                 continue;  // the root cluster never grows again: this event can never fire
             }
@@ -470,6 +484,7 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
             const bool top_active = current.top_state == ClusterHot::kTopActive;
             if (current.top_state == ClusterHot::kTopRoot) {
                 node_in_root_cluster_[endpoint] = 1;  // skip this node's next events early
+                stats_.num_root_dropped_entries++;
                 if (carries_twin) release_twin(entry.id, entry.key);
                 continue;
             }
@@ -479,6 +494,7 @@ CoreAlgorithmResult PCSTCoreAlgorithm::run() {
             }
             if (current.pauses != base_pauses) {
                 // Clusters on the part's path paused since the entry was created: delay it.
+                stats_.num_delayed_entries++;
                 const double base_pause = base_pauses != 0 ? base_pause_[entry.id] : 0.0;
                 entry.key = std::max(entry.key + (current.pause - base_pause), edge_event_time);
                 base_pause_[entry.id] = current.pause;
@@ -749,6 +765,7 @@ void PCSTCoreAlgorithm::merge_clusters(ClusterId cluster1_idx, ClusterId cluster
 // event scheduled while the node was inactive, at its deactivation time (schedule_inactive()).
 void PCSTCoreAlgorithm::resume_node_parts(NodeId node, double pause, double event_time) {
     implicit_nodes_[static_cast<uint32_t>(node) >> 6] &= ~(uint64_t{1} << (node & 63));
+    stats_.num_resumed_implicit_nodes++;
     const uint32_t begin = node_parts_start_[node];
     const uint32_t end = node_parts_start_[node + 1];
     const EdgePartId* const parts = node_parts_.data();
@@ -771,6 +788,7 @@ void PCSTCoreAlgorithm::resume_node_parts(NodeId node, double pause, double even
             if (has_positive_finite_cost(edge) && is_implicit(edge.endpoint[other_side])) {
                 key = edge.cost;
                 edge.state[other_side] += EdgeRec::kVersionUnit;  // scheduled at its deactivation time
+                stats_.num_skipped_initial_events++;
             } else {
                 key = initial_event_time(edge, graph_.root);
             }

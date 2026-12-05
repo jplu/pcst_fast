@@ -1,7 +1,8 @@
 // Differential regression test over a corpus of 20,000 random instances (see golden_corpus.h).
 //
 // * OutputsAreValidSubgraphs: every output is a valid solution, consistent with the other
-//   pruners (independent of the exact outputs: it must hold for any correct implementation).
+//   pruners (independent of the exact outputs: it must hold for any correct implementation), and
+//   the merge history given to the GW pruner satisfies its contract (merge_history_check.h).
 // * OutputsMatchReference: the exact outputs (nodes and edges, in output order) of all pruners
 //   match tests/data/golden_corpus.txt. Any change of behaviour, even a different but equally
 //   valid tie-breaking, shows up here.

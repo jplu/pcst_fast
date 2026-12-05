@@ -36,6 +36,76 @@ py::array_t<T> to_numpy(std::vector<T>&& values) {
     return py::array_t<T>(size, data, base);
 }
 
+namespace {
+
+// Forwards the messages to a Python logger (logging.Logger, LoggerAdapter, or any object with
+// the same log() and isEnabledFor() methods). The C++ levels map to the logging levels FATAL ->
+// CRITICAL, ERROR, WARNING, INFO, DEBUG, and TRACE -> 5 (below DEBUG). Messages are only
+// formatted for the levels the Python logger enables (checked once, when the call starts).
+//
+// The computation runs without the GIL: each message takes it to call the logger (there are few
+// messages, none in the algorithms' loops). An exception raised by the logger cannot cross the
+// C++ code: it is kept, further messages are dropped, and it is raised once the call is done.
+class PythonLogger final : public Logger {
+  public:
+    explicit PythonLogger(py::object logger) : logger_(std::move(logger)) {
+        if (!py::hasattr(logger_, "log") || !py::hasattr(logger_, "isEnabledFor")) {
+            throw py::type_error("logger must be a logging.Logger (or have its log() and isEnabledFor() methods).");
+        }
+        // The most detailed level the logger enables (FATAL if it enables none).
+        current_level_ = LogLevel::FATAL;
+        for (LogLevel level : {LogLevel::TRACE, LogLevel::DEBUG, LogLevel::INFO, LogLevel::WARNING, LogLevel::ERROR}) {
+            if (logger_.attr("isEnabledFor")(python_level(level)).cast<bool>()) {
+                current_level_ = level;
+                break;
+            }
+        }
+    }
+
+    // Raises the exception of a failed logger call, if any (with the GIL held).
+    void rethrow_error() {
+        if (error_) {
+            py::error_already_set error = std::move(*error_);
+            error_.reset();
+            throw error;
+        }
+    }
+
+    static int python_level(LogLevel level) {
+        switch (level) {
+        case LogLevel::FATAL: return 50;
+        case LogLevel::ERROR: return 40;
+        case LogLevel::WARNING: return 30;
+        case LogLevel::INFO: return 20;
+        case LogLevel::DEBUG: return 10;
+        default: return 5;
+        }
+    }
+
+  protected:
+    void log_impl(LogLevel level, const std::string& message) override {
+        py::gil_scoped_acquire gil;
+        if (error_) return;
+        try {
+            logger_.attr("log")(python_level(level), message);
+        } catch (py::error_already_set& error) {
+            error_.emplace(std::move(error));
+        }
+    }
+
+  private:
+    py::object logger_;
+    std::optional<py::error_already_set> error_;
+};
+
+py::dict statistics_to_dict(const Statistics& statistics) {
+    py::dict result;
+    statistics.for_each([&result](const char* name, int64_t value) { result[name] = value; });
+    return result;
+}
+
+}  // namespace
+
 LogLevel map_verbosity_to_log_level(int verbosity_level) {
     if (verbosity_level <= 0) return LogLevel::FATAL;
     if (verbosity_level == 1) return LogLevel::ERROR;
@@ -45,15 +115,17 @@ LogLevel map_verbosity_to_log_level(int verbosity_level) {
     return LogLevel::TRACE;
 }
 
-std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
+py::tuple pcst_fast(
     py::object edges_obj,
     py::array_t<double, py::array::c_style> prizes,
     py::array_t<double, py::array::c_style> costs,
     NodeId root,
     int num_clusters,
     const std::string& pruning_method_str,
-    int verbosity_level) {
-    
+    int verbosity_level,
+    py::object python_logger,
+    bool return_statistics) {
+
     // Fast path: C-contiguous int32 arrays are used in place (zero copy, as before).
     // Anything else (int64 arrays, lists, non-contiguous) is converted once to int64 with
     // numpy 'safe' casting (floats/uint64 are rejected), range-checked, and narrowed to int32.
@@ -118,7 +190,15 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
                                     ". Valid options are: 'none', 'simple', 'gw', 'strong'.");
     }
 
-    StderrLogger logger(map_verbosity_to_log_level(verbosity_level));
+    // Messages go to the Python logger if one is given, otherwise to the C-level stderr.
+    std::optional<PythonLogger> py_logger;
+    std::optional<StderrLogger> stderr_logger;
+    if (!python_logger.is_none()) {
+        py_logger.emplace(python_logger);
+    } else {
+        stderr_logger.emplace(map_verbosity_to_log_level(verbosity_level));
+    }
+    Logger& logger = py_logger ? static_cast<Logger&>(*py_logger) : static_cast<Logger&>(*stderr_logger);
     logger.log(LogLevel::INFO, "pcst_fast pybind called. Root: {}, Target Clusters: {}, Pruning: {}, Verbosity: {}",
                root, num_clusters, pruning_method_str, verbosity_level);
 
@@ -155,6 +235,7 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
     };
 
     PruningResult final_result;
+    Statistics statistics;
 
     // Enclosing heavy CPU computations in a tight scope to safely release Python's GIL.
     // Python APIs (like NumPy array instantiations) are excluded from this block.
@@ -163,6 +244,7 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
 
         PCSTCoreAlgorithm core_algo(graph, target_num_active_clusters, &logger);
         CoreAlgorithmResult core_result = core_algo.run();
+        statistics = core_result.statistics;
 
         std::unique_ptr<IPruner> pruner;
         switch (pruning_method) {
@@ -194,8 +276,14 @@ std::pair<py::array_t<NodeId>, py::array_t<EdgeId>> pcst_fast(
 
     logger.log(LogLevel::INFO, "Pruning finished. Result: {} nodes, {} edges.",
                final_result.nodes.size(), final_result.edges.size());
+    if (py_logger) py_logger->rethrow_error();
 
-    return std::make_pair(to_numpy(std::move(final_result.nodes)), to_numpy(std::move(final_result.edges)));
+    py::array_t<NodeId> nodes = to_numpy(std::move(final_result.nodes));
+    py::array_t<EdgeId> edges = to_numpy(std::move(final_result.edges));
+    if (return_statistics) {
+        return py::make_tuple(std::move(nodes), std::move(edges), statistics_to_dict(statistics));
+    }
+    return py::make_tuple(std::move(nodes), std::move(edges));
 }
 
 PYBIND11_MODULE(pcst_fast, m) {
@@ -217,6 +305,9 @@ PYBIND11_MODULE(pcst_fast, m) {
           py::arg("num_clusters"),
           py::arg("pruning"),
           py::arg("verbosity_level") = 0,
+          py::kw_only(),
+          py::arg("logger") = py::none(),
+          py::arg("return_statistics") = false,
           R"pbdoc(
         Runs the Prize-Collecting Steiner Forest algorithm (Fast C++ Implementation).
         Releases the Python Global Interpreter Lock (GIL) during C++ execution.
@@ -255,7 +346,14 @@ PYBIND11_MODULE(pcst_fast, m) {
                                               5: TRACE
                                              Messages are written to the process's C-level stderr
                                              (not through Python's sys.stderr, so they do not show up
-                                             in Jupyter notebook cells).
+                                             in Jupyter notebook cells). Ignored when a logger is given.
+            logger (logging.Logger, optional, keyword-only): Sends the messages to this logger instead
+                                             of stderr, at the levels CRITICAL, ERROR, WARNING, INFO,
+                                             DEBUG and 5 (TRACE). Only the messages of the levels it
+                                             enables when the call starts are produced. An exception
+                                             raised by the logger is raised once the computation is done.
+            return_statistics (bool, optional, keyword-only): Also return the statistics of the
+                                             growth phase (see Returns). Defaults to False.
 
         Returns:
             tuple[numpy.ndarray[int32], numpy.ndarray[int32]]: A pair containing:
@@ -265,6 +363,9 @@ PYBIND11_MODULE(pcst_fast, m) {
                 The arrays are not guaranteed to be sorted (sort them with numpy.sort if needed).
                 They hold the C++ results directly (no copy). Events that happen at exactly the
                 same time are processed in edge index order, so the result is deterministic.
+                With return_statistics=True, a third element: a dict of the counters of the growth
+                phase (int values), e.g. "total_num_merge_events" (the number of phase-1 edges),
+                "num_cluster_events" (deactivations), "num_stale_entries" (see the README).
 
         Raises:
             TypeError: If edges is not an integer array or nested list of integers.

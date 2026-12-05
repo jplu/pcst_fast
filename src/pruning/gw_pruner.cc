@@ -137,8 +137,7 @@ PruningResult GWPruner::prune(const PruningInput& input) {
         }
     }
 
-    std::reverse(final_edges.begin(), final_edges.end());
-
+    // The edges are kept in the order of the loop (reverse phase-1 order), as in the original.
     PruningResult result;
     result.edges = std::move(final_edges);
     result.nodes = build_final_node_set(num_nodes, node_deleted_, core.initial_node_filter);

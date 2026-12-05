@@ -14,6 +14,7 @@
 #include "pcst_fast/pruning/simple_pruner.h"
 #include "pcst_fast/pruning/gw_pruner.h"
 #include "pcst_fast/pruning/strong_pruner.h"
+#include "merge_history_check.h"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +204,7 @@ struct InstanceResult {
     std::array<uint64_t, kNumPruners> fingerprints{};
     std::array<double, kNumPruners> values{};  // prizes kept minus costs paid (finite instances)
     bool finite = true;
+    std::vector<std::string> history_errors;  // violations of the merge history contract
 };
 
 inline InstanceResult run_instance(const Instance& inst, Logger* logger) {
@@ -210,6 +212,7 @@ inline InstanceResult run_instance(const Instance& inst, Logger* logger) {
     const GraphData graph = inst.graph();
     PCSTCoreAlgorithm core(graph, inst.target, logger);
     CoreAlgorithmResult core_result = core.run();
+    test_utils::check_merge_history(graph, core_result, result.history_errors);
     PruningInput input{graph, core_result, logger};
     for (int k = 0; k < kNumPruners; ++k) {
         result.outputs[k] = make_pruner(k)->prune(input);
@@ -233,6 +236,7 @@ inline void check_instance(const Instance& inst, const InstanceResult& result, s
     const size_t n = inst.prizes.size();
     const size_t m = inst.edges.size();
     auto fail = [&errors](const std::string& message) { errors.push_back(message); };
+    for (const std::string& error : result.history_errors) fail(error);
 
     // Union-find over nodes.
     std::vector<int> parent(n);

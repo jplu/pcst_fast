@@ -79,7 +79,10 @@ vertices, edges = pcst_fast.pcst_fast(
     root,
     num_clusters,
     pruning,
-    verbosity_level=0
+    verbosity_level=0,
+    *,
+    logger=None,
+    return_statistics=False
 )
 ```
 
@@ -117,7 +120,13 @@ Constraints can be applied, such as requiring a specific `root` node (PCST varia
 *   `verbosity_level` (`int`, optional):
     *   Controls the verbosity of the C++ backend logging. Messages are written to the process's C-level `stderr` (not through Python's `sys.stderr`, so they do not appear in Jupyter notebook cells).
     *   Levels: `0` (FATAL), `1` (ERROR), `2` (WARNING), `3` (INFO), `4` (DEBUG), `5` (TRACE).
-    *   Default: `0`.
+    *   Default: `0`. Ignored when a `logger` is given.
+*   `logger` (`logging.Logger`, optional, keyword-only):
+    *   Sends the messages to this Python logger instead of the C-level `stderr` (so they follow its handlers, and show up in notebooks). The C++ levels map to `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG` and `5` (TRACE, below `DEBUG`).
+    *   Only the messages of the levels the logger enables when the call starts are produced (`logger.isEnabledFor`). Any object with the `log(level, message)` and `isEnabledFor(level)` methods of `logging.Logger` works (e.g. a `LoggerAdapter`).
+    *   The computation runs without the GIL: each message takes it back to call the logger (there are only a handful of messages per call). An exception raised by the logger is raised once the computation is done.
+*   `return_statistics` (`bool`, optional, keyword-only):
+    *   Also return the statistics of the growth phase (see Returns). Default: `False`.
 
 ### Returns
 
@@ -130,12 +139,17 @@ Constraints can be applied, such as requiring a specific `root` node (PCST varia
 
     Events that happen at exactly the same time (typically with integer-valued inputs) are processed in a fixed order, by edge index, so the result is deterministic; it can differ from the original `pcst_fast` in such cases, which picks another, equally valid, edge (see the [NOTES](NOTES.md)).
 
+*   With `return_statistics=True`, a third element: a `dict` of counters (`int`) of the growth phase.
+    *   Processed events, as in the original `pcst_fast`: `total_num_edge_events` (of which `num_deleted_edge_events`, `num_merged_edge_events`: both endpoints already in one cluster, `total_num_merge_events`: the phase-1 edges, split into `num_active_active_merge_events` and `num_active_inactive_merge_events`, merges into the root cluster not counted in either, and `total_num_edge_growth_events`, split the same way), and `num_cluster_events` (deactivations).
+    *   Work of this implementation's event queue, on top of these events or avoided: `num_stale_entries` (queue entries superseded or deleted before they come out), `num_root_dropped_entries` (entries of parts in the root cluster), `num_parked_events`, `num_delayed_entries` and `num_resumed_events` (events of inactive clusters, parked and pushed back when they grow again), `num_twin_events` and `num_released_twins` (pairs of events carried by a single entry, and those that needed their own entry in the end), `num_implicit_nodes`, `num_implicit_parts`, `num_resumed_implicit_nodes` and `num_skipped_initial_events` (zero-prize nodes, whose events are only queued once they grow). See the [NOTES](NOTES.md) for these mechanisms.
+
 ### Raises
 
 *   `TypeError`: If `edges` is not an integer array or a nested list of integers.
 *   `ValueError`: If input arguments are invalid (e.g., incorrect array shapes or dimensions; negative or NaN costs/prizes; invalid `num_clusters`; unrecognized `pruning` string).
 *   `IndexError`: If node indices provided in `edges` or the `root` index are outside the valid range `[0, num_nodes)`, including indices that do not fit in a 32-bit signed integer.
 *   `RuntimeError`: If the underlying C++ algorithm encounters an internal error. Check the logged output for more details based on the `verbosity_level`.
+*   Any exception raised by the `logger`.
 
 ## Example
 
@@ -193,6 +207,14 @@ selected_nodes_forest, selected_edge_indices_forest = pcst_fast.pcst_fast(
 
 print(f"Selected Nodes: {selected_nodes_forest}")
 print(f"Selected Edge Indices: {selected_edge_indices_forest}")
+
+# --- Messages through Python's logging, and statistics ---
+import logging
+logging.basicConfig(level=logging.INFO)
+selected_nodes, selected_edges, stats = pcst_fast.pcst_fast(
+    edges, prizes, costs, -1, 1, "gw", logger=logging.getLogger("pcst_fast"), return_statistics=True
+)
+print(f"{stats['total_num_merge_events']} merges, {stats['num_cluster_events']} deactivations")
 
 # --- Example of Expected Error ---
 print("\n--- Example: Triggering ValueError (Negative Prize) ---")

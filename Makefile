@@ -49,7 +49,7 @@ else
 endif
 
 CORE_SRCS = $(wildcard $(SRCDIR)/*.cc $(SRCDIR)/pruning/*.cc)
-TEST_NAMES = logger end_to_end pcst_core_algorithm radix_queue no_pruner simple_pruner gw_pruner strong_pruner golden_corpus pcst_performance
+TEST_NAMES = logger end_to_end pcst_core_algorithm radix_queue no_pruner simple_pruner gw_pruner strong_pruner golden_corpus differential pcst_performance
 TEST_BASE_SRCS = $(foreach test,$(TEST_NAMES),$(TESTDIR)/$(test)_test.cc)
 BINDING_SRC = $(BINDINGSDIR)/pcst_fast_pybind.cc
 GTEST_SRCS = $(EXTERNALDIR)/googletest/googletest/src/gtest-all.cc
@@ -61,6 +61,9 @@ CORE_OBJS_DEBUG = $(patsubst $(SRCDIR)/%.cc,$(OBJDIR_DEBUG)/src/%.o,$(filter %.c
 TEST_BASE_OBJS_DEBUG = $(patsubst $(TESTDIR)/%.cc,$(OBJDIR_DEBUG)/tests/%.o,$(filter %.cc,$(TEST_BASE_SRCS)))
 GTEST_OBJS_DEBUG = $(patsubst $(EXTERNALDIR)/googletest/googletest/src/%.cc,$(OBJDIR_DEBUG)/gtest/%.o,$(GTEST_SRCS))
 GTEST_MAIN_OBJS_DEBUG = $(patsubst $(EXTERNALDIR)/googletest/googletest/src/%.cc,$(OBJDIR_DEBUG)/gtest/%.o,$(GTEST_MAIN_SRCS))
+# The original pcst_fast package (tests/reference), reference implementation of the tests below.
+ORIGINAL_OBJS_DEBUG = $(OBJDIR_DEBUG)/tests/reference/original_pcst.o
+TESTS_WITH_ORIGINAL = differential pcst_core_algorithm
 
 TEST_EXECS = $(patsubst $(TESTDIR)/%.cc,$(BINDIR)/%,$(filter %.cc,$(TEST_BASE_SRCS)))
 PYTHON_MODULE_NAME = pcst_fast
@@ -81,7 +84,7 @@ endif
 # Dynamic Release target directory inclusion
 DIRS_TO_CREATE = $(filter-out ., $(OBJDIR_RELEASE)/src $(OBJDIR_RELEASE)/src/pruning $(OBJDIR_RELEASE)/bindings \
                    $(OBJDIR_RELEASE)/tests $(OBJDIR_RELEASE)/tests/pruning $(OBJDIR_RELEASE)/gtest \
-                   $(OBJDIR_DEBUG)/src $(OBJDIR_DEBUG)/src/pruning $(OBJDIR_DEBUG)/tests $(OBJDIR_DEBUG)/tests/pruning $(OBJDIR_DEBUG)/gtest \
+                   $(OBJDIR_DEBUG)/src $(OBJDIR_DEBUG)/src/pruning $(OBJDIR_DEBUG)/tests $(OBJDIR_DEBUG)/tests/pruning $(OBJDIR_DEBUG)/tests/reference $(OBJDIR_DEBUG)/gtest \
                    $(BINDIR) $(LIBDIR) $(PYTHON_MODULE_DIR))
 
 .PHONY: all test test_python clean python_binding run_tests build_tests check_compiler astyle content benchmark
@@ -134,7 +137,7 @@ all: check_compiler python_binding
 
 astyle:
 	@echo "Formatting C++ files"
-	astyle --style=google --mode=c --recursive --suffix=none "src/*.cc" "include/*.h" "tests/*.cc" "tests/*.h" "bindings/*.cc"
+	astyle --style=google --mode=c --recursive --suffix=none --exclude=tests/reference/original "src/*.cc" "include/*.h" "tests/*.cc" "tests/*.h" "bindings/*.cc"
 
 content:
 	@echo "Generate repository content"
@@ -176,6 +179,8 @@ $(BINDIR)/%_test: | $(BINDIR) $(DIRS_TO_CREATE)
 $(BINDIR)/%_test: $(OBJDIR_DEBUG)/tests/%_test.o $(CORE_OBJS_DEBUG) $(GTEST_OBJS_DEBUG) $(GTEST_MAIN_OBJS_DEBUG)
 	@echo "Linking test executable $@"
 	$(CXX) $(CXXFLAGS_DEBUG) $(LDFLAGS) $^ -o $@ $(LDLIBS)
+
+$(foreach test,$(TESTS_WITH_ORIGINAL),$(BINDIR)/$(test)_test): $(ORIGINAL_OBJS_DEBUG)
 
 run_tests: build_tests
 	@echo "Running tests..."
@@ -246,5 +251,5 @@ clean:
 	@echo "Clean complete."
 
 DEPFILES_RELEASE = $(CORE_OBJS_RELEASE:.o=.d) $(BINDING_OBJS_RELEASE:.o=.d) $(OBJDIR_RELEASE)/tests/pcst_performance_test.d
-DEPFILES_DEBUG = $(CORE_OBJS_DEBUG:.o=.d) $(TEST_BASE_OBJS_DEBUG:.o=.d) $(GTEST_OBJS_DEBUG:.o=.d) $(GTEST_MAIN_OBJS_DEBUG:.o=.d)
+DEPFILES_DEBUG = $(CORE_OBJS_DEBUG:.o=.d) $(TEST_BASE_OBJS_DEBUG:.o=.d) $(ORIGINAL_OBJS_DEBUG:.o=.d) $(GTEST_OBJS_DEBUG:.o=.d) $(GTEST_MAIN_OBJS_DEBUG:.o=.d)
 -include $(DEPFILES_RELEASE) $(DEPFILES_DEBUG)
